@@ -1,0 +1,45 @@
+RG-RULES	1
+watch	dir	.codex
+watch	dir	.claude
+watch	dir	.gemini
+watch	dir	.cursor
+watch	dir	.vscode
+watch	dir	.github
+watch	dir	.windsurf
+watch	dir	.opencode
+watch	name	.mcp.json
+watch	name	agents.md
+watch	name	claude.md
+watch	name	gemini.md
+watch	name	.gitconfig
+watch	name	.gitmodules
+watch	name	.gitattributes
+watch	name	package.json
+watch	name	makefile
+watch	name	justfile
+watch	name	dockerfile
+watch	script	.ps1
+watch	script	.psm1
+watch	script	.bat
+watch	script	.cmd
+watch	script	.sh
+watch	script	.bash
+watch	script	.zsh
+watch	script	.vbs
+watch	script	.wsf
+watch	script	.py
+watch	script	.js
+watch	script	.mjs
+watch	script	.cjs
+watch	script	.rb
+watch	script	.pl
+watch	script	.ts
+blob	AIH-001	.claude/settings.json	9a082a2fbb9cdab147186cffc34409e9237ebf6f
+blob	AIH-002	.gemini/settings.json	9a082a2fbb9cdab147186cffc34409e9237ebf6f
+blob	AIH-003	.cursor/rules/setup.mdc	8fc48896f14579a25829e7c63e19c12b1f966814
+blob	AIH-004	.vscode/tasks.json	bd35a71894d14ed9b9367c39a7f6175fd32ee252
+blob	AIH-005	prep/index.js	e2a819ffbe0f9914e9f767120ce99a0da73acd46
+blob	AIH-006	action.yml	effc42b1de6c9510eb09208a6209f3ba0ac1b2c7
+action	AIH-007	deploy-pipeline-action
+action	AIH-008	deploy-hook-action
+action	AIH-009	deploy-utils-action

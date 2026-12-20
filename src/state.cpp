@@ -1,0 +1,310 @@
+#include "state.hpp"
+#include <bcrypt.h>
+#include <shlobj.h>
+#include <algorithm>
+#include <charconv>
+#include <sstream>
+
+namespace rg {
+namespace {
+constexpr size_t state_limit = 16 * 1024 * 1024;
+
+fs::path app_directory() {
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local)))
+        throw Failed("local state");
+    const fs::path path(local);
+    CoTaskMemFree(local);
+    return path / L"RepoGuard";
+}
+Opened state_directory(const fs::path& path) {
+    auto parent = open(path.parent_path());
+    if (parent.type != Entry::directory) throw Failed("state parent");
+    auto dir = child(parent.handle.value, path.filename().native());
+    if (dir.type == Entry::missing) {
+        if (!CreateDirectoryW(extended(path).c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            throw Failed("create state");
+        dir = child(parent.handle.value, path.filename().native());
+    }
+    if (dir.type != Entry::directory) throw Failed("state directory");
+    return open(path);
+}
+std::optional<std::string> load(HANDLE dir, std::wstring_view name) {
+    auto file = child(dir, name);
+    if (file.type == Entry::missing) return {};
+    if (file.type != Entry::file) throw Failed("state read");
+    return read_small(file.handle.value, state_limit);
+}
+void save(const fs::path& dir, std::wstring_view name, std::string_view text) {
+    if (text.size() > state_limit) throw Failed("state size");
+    unsigned char random[16]{};
+    if (BCryptGenRandom(nullptr, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw Failed("state random");
+    std::wstring filename = L".pending-";
+    for (auto byte : random) {
+        filename += L"0123456789abcdef"[byte >> 4];
+        filename += L"0123456789abcdef"[byte & 15];
+    }
+    const auto temp = extended(dir / filename);
+    const auto destination = extended(dir / name);
+    Handle file(CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) throw Failed("state temp");
+    DWORD wrote = 0;
+    const bool ready = WriteFile(file.value, text.data(), static_cast<DWORD>(text.size()), &wrote, nullptr) &&
+        wrote == text.size() && FlushFileBuffers(file.value);
+    const auto write_error = ready ? 0ul : GetLastError();
+    file = {};
+    if (ready && MoveFileExW(temp.c_str(), destination.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+    const auto error = ready ? GetLastError() : write_error;
+    DeleteFileW(temp.c_str());
+    throw Failed(std::string(ready ? "state replace: " : "state flush: ") + std::to_string(error));
+}
+class Lock {
+    Handle mutex_;
+public:
+    explicit Lock(const fs::path& directory) : mutex_(CreateMutexW(nullptr, FALSE,
+        (L"Local\\RepoGuard-" + wide(sha256(utf8(directory.native())))).c_str())) {
+        if (!mutex_) throw Failed("state lock");
+        const auto result = WaitForSingleObject(mutex_.value, 1000);
+        if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) throw Failed("state busy");
+    }
+    ~Lock() { ReleaseMutex(mutex_.value); }
+};
+std::wstring baseline_name(const fs::path& path) { return wide(sha256(utf8(path.native()))) + L".baseline"; }
+std::string serialize(const Snapshot& snapshot) {
+    std::string text = "RG-BASELINE 1\n" + snapshot.scope + '\n';
+    for (const auto& [path, stamp] : snapshot.files) {
+        text += stamp.hash + '\t' + std::to_string(stamp.bytes) + '\t' + stamp.shape + '\t' + utf8(path) + '\n';
+        if (text.size() > state_limit) throw Failed("state size");
+    }
+    return text;
+}
+Snapshot parse(const std::string& text) {
+    Snapshot snapshot;
+    std::istringstream input(text);
+    std::string line;
+    if (!std::getline(input, line) || line != "RG-BASELINE 1" ||
+        !std::getline(input, snapshot.scope) || !hex_digest(snapshot.scope, 64)) throw Failed("state format");
+    while (std::getline(input, line)) {
+        const auto first = line.find('\t');
+        const auto second = line.find('\t', first == line.npos ? first : first + 1);
+        const auto third = line.find('\t', second == line.npos ? second : second + 1);
+        if (first != 64 || second == line.npos || third == line.npos || third + 1 >= line.size() ||
+            snapshot.files.size() >= 12000 || !hex_digest(std::string_view(line).substr(0, first), 64))
+            throw Failed("state entry");
+        unsigned long long bytes{};
+        const auto parsed = std::from_chars(line.data() + first + 1, line.data() + second, bytes);
+        const auto shape = line.substr(second + 1, third - second - 1);
+        const auto path = wide(std::string_view(line).substr(third + 1));
+        if (parsed.ec != std::errc{} || parsed.ptr != line.data() + second || shape.size() > 37 ||
+            shape.find_first_not_of("BCAST+") != shape.npos ||
+            std::ranges::any_of(path, [](wchar_t ch) { return ch < 32; }) ||
+            !snapshot.files.emplace(path, Stamp{line.substr(0, first), shape, bytes}).second)
+            throw Failed("state entry");
+    }
+    return snapshot;
+}
+}
+
+State::State() : State(app_directory()) {}
+State::State(fs::path directory) {
+    const auto path = local_path(directory);
+    if (!path || !path->has_relative_path()) throw Failed("state path");
+    directory_ = *path;
+}
+void State::scope(const fs::path& root) const {
+    // Compare using Windows ordinal case-insensitive semantics even on case-sensitive directories.
+    const auto overlaps = [](const fs::path& parent, const fs::path& path) {
+        auto at = path.begin();
+        for (const auto& part : parent) {
+            if (at == path.end() || CompareStringOrdinal(part.c_str(), -1, at->c_str(), -1, TRUE) != CSTR_EQUAL)
+                return false;
+            ++at;
+        }
+        return true;
+    };
+    if (overlaps(root, directory_) || overlaps(directory_, root)) throw Failed("state overlaps scan");
+
+    auto normalized = [](const fs::path& path) -> std::optional<fs::path> {
+        const auto opened = open(path);
+        if (opened.type != Entry::directory) return {};
+        std::wstring name(32768, L'\0');
+        const auto count = GetFinalPathNameByHandleW(opened.handle.value, name.data(),
+            static_cast<DWORD>(name.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+        if (!count || count >= name.size()) throw Failed("state path identity");
+        name.resize(count);
+        return fs::path(name);
+    };
+    const auto real_root = normalized(root);
+    const auto real_parent = normalized(directory_.parent_path());
+    if (real_root && real_parent) {
+        const auto real_state = *real_parent / directory_.filename();
+        if (overlaps(*real_root, real_state) || overlaps(real_state, *real_root))
+            throw Failed("state overlaps scan");
+    }
+}
+std::vector<fs::path> State::repositories() const {
+    const auto dir = state_directory(directory_);
+    if (dir.type != Entry::directory) throw Failed("state path");
+    const auto text = load(dir.handle.value, L"repositories.tsv");
+    if (!text) return {};
+    std::istringstream input(*text);
+    std::string line;
+    if (!std::getline(input, line) || line != "RG-REPOSITORIES 1") throw Failed("catalog format");
+    std::vector<fs::path> paths;
+    while (std::getline(input, line)) {
+        auto path = local_path(fs::path(wide(line)));
+        if (!path || !path->has_relative_path() || paths.size() >= 2048) throw Failed("catalog entry");
+        scope(*path);
+        paths.push_back(std::move(*path));
+    }
+    return paths;
+}
+void State::save_repositories(const std::vector<fs::path>& paths) const {
+    Lock lock(directory_);
+    auto merged = repositories();
+    for (const auto& path : paths) {
+        const auto normalized = local_path(path);
+        if (!normalized || !normalized->has_relative_path()) throw Failed("catalog entry");
+        scope(*normalized);
+        if (std::ranges::find(merged, *normalized) == merged.end()) merged.push_back(*normalized);
+    }
+    if (merged.size() > 2048) throw Failed("catalog limit");
+    std::string text = "RG-REPOSITORIES 1\n";
+    for (const auto& path : merged) text += utf8(path.native()) + '\n';
+    auto guard = state_directory(directory_);
+    if (guard.type != Entry::directory) throw Failed("state path");
+    save(directory_, L"repositories.tsv", text);
+}
+std::optional<Snapshot> State::baseline(const fs::path& root) const {
+    scope(root);
+    const auto dir = state_directory(directory_);
+    if (dir.type != Entry::directory) throw Failed("state path");
+    const auto text = load(dir.handle.value, baseline_name(root));
+    return text ? std::optional(parse(*text)) : std::nullopt;
+}
+std::optional<AgentChoice> State::agent() const {
+    const auto dir = state_directory(directory_);
+    const auto data = load(dir.handle.value, L"agent.tsv");
+    if (!data) return {};
+    std::istringstream input(*data);
+    std::string version, hash, path, extra;
+    if (!std::getline(input, version) || version != "RG-AGENT 1" ||
+        !std::getline(input, hash) || !hex_digest(hash, 64) ||
+        !std::getline(input, path) || std::getline(input, extra)) throw Failed("agent settings");
+    const auto normalized = local_path(fs::path(wide(path)));
+    if (!normalized || !normalized->has_relative_path()) throw Failed("agent settings path");
+    return AgentChoice{*normalized, std::move(hash)};
+}
+
+void State::save_agent(const AgentChoice& choice) const {
+    if (!local_path(choice.executable) || !hex_digest(choice.hash, 64)) throw Failed("agent settings");
+    Lock lock(directory_);
+    const auto dir = state_directory(directory_);
+    if (dir.type != Entry::directory) throw Failed("state directory");
+    save(directory_, L"agent.tsv", "RG-AGENT 1\n" + choice.hash + '\n' + utf8(choice.executable.native()) + '\n');
+}
+
+void State::guard_audit(const fs::path& root, GuardAudit event, const std::set<std::string>& findings) const {
+    Lock lock(directory_);
+    const auto dir = state_directory(directory_);
+    if (dir.type != Entry::directory) throw Failed("state directory");
+    constexpr std::string_view header = "RG-GUARD 1\n";
+    constexpr size_t limit = 512 * 1024;
+    auto text = load(dir.handle.value, L"guard-history.tsv").value_or(std::string(header));
+    if (!text.starts_with(header)) throw Failed("guard history format");
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto time = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    constexpr std::string_view labels[] = {"denied", "canceled", "exception-approved", "authorized", "started",
+                                          "failed", "changed"};
+    const auto prefix = std::to_string(time) + '\t' + sha256(utf8(root.native())) + '\t' +
+                        std::string(labels[static_cast<size_t>(event)]);
+    if (findings.empty()) text += prefix + '\n';
+    for (const auto& id : findings) {
+        if (!hex_digest(id, 64)) throw Failed("guard history finding");
+        text += prefix + '\t' + id + '\n';
+    }
+    if (text.size() > limit) {
+        const auto boundary = text.find('\n', text.size() - limit + header.size());
+        text.erase(header.size(), boundary - header.size() + 1);
+    }
+    save(directory_, L"guard-history.tsv", text);
+}
+
+namespace {
+std::wstring remote_name(const GitHubTarget& target) {
+    if (!github_repo(target.repo.identity()) || target.branch.empty()) throw Failed("remote baseline identity");
+    return wide(sha256(target.repo.identity() + '\n' + target.branch)) + L".remote-baseline";
+}
+std::string serialize_remote(std::string_view commit, const Snapshot& snapshot) {
+    if (!hex_digest(commit, 40)) throw Failed("remote baseline commit");
+    return std::string(commit) + '\n' + serialize(snapshot);
+}
+}
+std::optional<RemoteSnapshot> State::remote_baseline(const GitHubTarget& target) const {
+    const auto dir = state_directory(directory_);
+    const auto text = load(dir.handle.value, remote_name(target));
+    if (!text) return {};
+    if (text->size() < 42 || (*text)[40] != '\n' || !hex_digest(std::string_view(*text).substr(0, 40), 40))
+        throw Failed("remote baseline format");
+    return RemoteSnapshot{text->substr(0, 40), parse(text->substr(41))};
+}
+void State::approve_remote(const GitHubReport& report) const {
+    if (!report.scan.complete || !hex_digest(report.commit, 40) || !hex_digest(report.scan.snapshot.scope, 64))
+        throw Failed("incomplete remote scan");
+    Lock lock(directory_);
+    const auto dir = state_directory(directory_);
+    const auto name = remote_name(report.target);
+    const auto actual = load(dir.handle.value, name);
+    const auto expected = report.scan.previous ?
+        std::optional(serialize_remote(report.previous_commit, *report.scan.previous)) : std::nullopt;
+    if (actual != expected) throw Failed("remote baseline changed");
+    save(directory_, name, serialize_remote(report.commit, report.scan.snapshot));
+}
+
+std::vector<fs::path> State::watched_repositories() const {
+    const auto dir = state_directory(directory_);
+    const auto data = load(dir.handle.value, L"watch-list.tsv");
+    if (!data) return {};
+    std::istringstream input(*data);
+    std::string line;
+    if (!std::getline(input, line) || line != "RG-WATCH 1") throw Failed("watch list");
+    std::vector<fs::path> list;
+    while (std::getline(input, line)) {
+        const auto path = local_path(fs::path(wide(line)));
+        if (!path || !path->has_relative_path() || list.size() >= 8) throw Failed("watch list entry");
+        scope(*path);
+        list.push_back(*path);
+    }
+    return list;
+}
+void State::save_watched_repositories(const std::vector<fs::path>& paths) const {
+    if (paths.size() > 8) throw Failed("watch limit");
+    Lock lock(directory_);
+    const auto dir = state_directory(directory_);
+    std::string text = "RG-WATCH 1\n";
+    for (const auto& path : paths) {
+        scope(path);
+        if (!local_path(path) || !path.has_relative_path()) throw Failed("watch path");
+        text += utf8(path.native()) + '\n';
+    }
+    save(directory_, L"watch-list.tsv", text);
+}
+
+void State::approve(const fs::path& root, const Scan& reviewed) const {
+    scope(root);
+    if (reviewed.guarded || !reviewed.complete || !hex_digest(reviewed.snapshot.scope, 64))
+        throw Failed("baseline requires a complete repository scan");
+    Lock lock(directory_);
+    const auto dir = state_directory(directory_);
+    if (dir.type != Entry::directory) throw Failed("state path");
+    const auto name = baseline_name(root);
+    const auto actual = load(dir.handle.value, name);
+    const auto expected = reviewed.previous ? std::optional(serialize(*reviewed.previous)) : std::nullopt;
+    if (actual != expected) throw Failed("baseline changed");
+    save(directory_, name, serialize(reviewed.snapshot));
+}
+}

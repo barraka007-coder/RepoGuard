@@ -1,0 +1,11 @@
+RepoGuard is distributed under the MIT license. No third-party library ships with
+the portable application. It uses operating-system components supplied by Windows.
+Microsoft Visual C++ static runtime code is included under the Visual Studio
+redistribution terms. No separate VC++ Redistributable download is required.
+
+The setup executable uses Inno Setup 7.1.1.
+Copyright (C) 1997-2026 Jordan Russell. All rights reserved.
+Portions Copyright (C) 2000-2026 Martijn Laan. All rights reserved.
+https://jrsoftware.org/
+The Inno Setup engine contains its own third-party notices and is used without
+local modifications. Tool binaries are not included in RepoGuard's distributions.

@@ -1,0 +1,55 @@
+# Testing
+
+Configure with CMake and run CTest against the Release configuration.
+
+    cmake -S . -B build -A x64
+    cmake --build build --config Release
+    ctest --test-dir build -C Release --output-on-failure
+
+The core suite generates unique temporary directories under the CTest working directory. Fixtures hold synthetic content. No Git hooks, workflow steps or script fixtures are executed.
+
+| Area | Verified cases |
+|---|---|
+| Filesystem | Unicode path over 260 characters, NTFS junction and hard-link rejection, rejection of UNC paths, alternate streams and drive-root escape attempts |
+| Git | Repository discovery, worktree pointers, common Git metadata, `core.hooksPath`, external hook directory approvals and a referenced extensionless task script |
+| Analysis | SHA-256 known vector, synthetic exact Git blob match, unpinned Action, automatic execution markers, malformed JSON and cancellation |
+| State | Explicit first baseline, private preview format, stale concurrent review rejection and all four change types |
+| GUI smoke check | Native window startup, Czech/English and light/dark toggles, idle resource sample, clean close |
+
+## M2 verification
+
+Both CTest suites passed on Windows 11 25H2 with MSVC Release x64. The watch suite checks native notifications for creation, modification, removal and rename, Unicode and nested paths, concurrent subscriptions, quiet periods, junction boundaries, notification overflow, rearming, cancellation and restart. The junction fixtures require a regular user process outside the Codex sandbox.
+
+A Win32 GUI automation check used a test-build catalog under the build directory. It verified the inactive-repository change marker, the subsequent scan on selection, immediate notifications, refreshed findings, stopping a subscription and closing with another subscription active. See [measurements](BENCHMARKS.md) for runtime conditions.
+
+One earlier test executable was blocked by Kaspersky. The final CTest run passed with Kaspersky enabled. The basis of the earlier detection was not determined.
+
+## M3 Guarded Launch
+
+The guard CTest target uses an inert native executable copied into a temporary test installation outside the repository. It receives the validated `--cd` argument, records its launch by writing a fixed marker in the synthetic workspace and exits. Inspection treats fixture scripts as data.
+
+Tests cover clean automatic authorization, critical rejection, exact single-launch exceptions and hash invalidation, a startup cancellation, changed input during inspection and immediately before start, repository-provided fake executables, altered executable identity, damaged baseline, malformed global configuration, external script authorization and lifecycle tracking. M1 and M2 use the existing core and watch suites. Native UI checks used an isolated catalog and synthetic Codex paths. The check verified clean automatic launch, handling a second launch request while the first process was running, and displaying a new suspicious finding during monitoring. All three CTest suites passed with Kaspersky active. No antivirus detection blocked the final build or measured test runs. Real Codex CLI startup was outside these tests. See [measurements](BENCHMARKS.md#m3-guarded-launch-compared-with-m2).
+
+## Folder picker verification
+
+The 0.2.1 GUI check used a test-build catalog under the build directory. It opened the native folder picker from **Browse…**, **Add repository** and **Find in folder**, canceled without adding entries, added a repository with a Unicode name and found a nested Git repository through the picker. Both CTest suites also passed.
+
+## M4 release checks
+
+The Release x64 run passed all four CTest suites (core, watch, guard and github). The GitHub suite uses synthetic API fixtures for branch and SHA selection, branch rules pagination, commit isolation, baseline separation and approval, anonymous and private response shapes, invalid credentials and insufficient permissions, inconsistent blobs, oversized or malformed responses, truncated tree fallback, redirect refusal, rate limits, offline behavior and cancellation. It also checks local tracking branch discovery and detached HEAD fallback, watch persistence, and checked-handle removal of a single synthetic state file.
+
+The Win32 smoke check used an isolated catalog and no stored token. It verified hidden startup, restoring active watches, duplicate-instance handoff, minimizing to the tray, watch processing under a burst, Czech and English labels, theme switching and both GitHub dialogs. A separate anonymous HTTPS check of the public github/gitignore repository reached the commit-scoped results and reported unverified coverage where appropriate. No account or real token was used.
+
+The production installer candidate ran a per-user English installation, Czech reinstall and silent uninstall in an isolated path. Verification checked the installed executable hash, application removal, preservation of a synthetic user file, unchanged existing RepoGuard data and no change to the Windows Run value. The final 1.0.0 installer passed the same EN installation, CS reinstall and uninstall path. Package checks covered AMD64 machine type and version, archive contents, checksums and Authenticode status. A final Win32 smoke run also verified removal and reactivation of a saved subscription through the watch button.
+
+Real private GitHub access, Credential Manager persistence, interactive data purge against actual RepoGuard state, real Windows sign-in autostart and a reboot were outside the authorized test setup. The switch-driven tray launch and fixtures exercise the startup and restart path without making system autostart changes. Complete those integration checks on a test account or VM before declaring their environment verified. No antivirus alert blocked the final regression or packaging runs. [Measured results](BENCHMARKS.md#m4-windows-tray-and-github-inspector)
+
+### Manual acceptance check
+
+1. Verify the SHA-256 manifest, then install for the current user or extract the portable package. Leave startup unchecked for the initial test.
+2. Add and watch a disposable local repository. Save a harmless change to AGENTS.md and check that the findings update. Minimize to the tray, reopen it from the icon or launch the EXE again, and confirm the same instance and restored watch.
+3. Click Check GitHub and enter github/gitignore or use the suggested remote. Confirm the branch, date and full commit in the details. Review any unknown policy data. If the content scan completes, explicitly approve that GitHub state and repeat against the same commit.
+4. In a separate authorized test account, exercise the limited private-read PAT and its removal. If you choose to verify sign-in startup, enable it explicitly and sign out and back in. Check that the icon returns and the watch resumes.
+5. Quit from the tray, reinstall and then uninstall. Leave the user-data option off unless the test account's state is disposable.
+
+Coverage remains bounded. The test run excluded live malware, high-DPI and visual accessibility review, and cross-version Windows testing. Shell and YAML checks recognize selected static constructs. Network shares are outside the supported scope.

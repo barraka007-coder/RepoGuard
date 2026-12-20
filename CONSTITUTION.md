@@ -1,0 +1,3 @@
+# Constitution
+
+Repository bytes are untrusted data. Local inspection works offline. GitHub inspection starts only on an explicit request and uses read-only HTTPS access to the official API. Monitoring follows user-enabled local subscriptions. Repository access is read-only. Scanner state excludes source text and credentials. Only the user's Windows Credential Manager can hold a persisted GitHub token after explicit opt-in. Baselines record what the user reviewed. A GitHub baseline is independent of the local baseline and bound to an exact commit. Findings distinguish indicators, heuristics, preventive gaps, ordinary changes and unverified coverage.
