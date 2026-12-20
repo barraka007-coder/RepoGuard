@@ -829,8 +829,11 @@ bool repo_directory(HANDLE directory) {
 }
 
 void search(const fs::path& root, HANDLE dir, unsigned depth, size_t& visited,
-            Discovery& result, std::stop_token stop) {
-    if (repo_directory(dir)) result.repositories.push_back(root);
+            Discovery& result, std::stop_token stop, bool nested) {
+    if (repo_directory(dir)) {
+        result.repositories.push_back(root);
+        if (!nested) return;
+    }
     if (depth >= depth_limit || result.repositories.size() >= 2048) { result.complete = false; return; }
     if (!entries(dir, stop, [&](std::wstring_view name, DWORD attrs) {
         if (++visited > entry_limit || result.repositories.size() >= 2048) return false;
@@ -839,7 +842,7 @@ void search(const fs::path& root, HANDLE dir, unsigned depth, size_t& visited,
         try { if (ignored.contains(key(path.filename()))) return true; }
         catch (const Failed&) { result.complete = false; return true; }
         const auto next = child(dir, name);
-        if (next.type == Entry::directory) search(path, next.handle.value, depth + 1, visited, result, stop);
+        if (next.type == Entry::directory) search(path, next.handle.value, depth + 1, visited, result, stop, nested);
         else result.complete = false;
         return true;
     })) result.complete = false;
@@ -890,14 +893,14 @@ bool is_repo(const fs::path& path) {
     const auto root = open(path);
     return root.type == Entry::directory && repo_directory(root.handle.value);
 }
-Discovery discover(const fs::path& path, std::stop_token stop) {
+Discovery discover(const fs::path& path, std::stop_token stop, bool nested) {
     const auto root = local_path(path);
     if (!root || !root->has_relative_path()) throw Failed("scope");
     const auto dir = open(*root);
     if (dir.type != Entry::directory) throw Failed("scope");
     Discovery result;
     size_t visited = 0;
-    search(*root, dir.handle.value, 0, visited, result, stop);
+    search(*root, dir.handle.value, 0, visited, result, stop, nested);
     std::ranges::sort(result.repositories);
     return result;
 }

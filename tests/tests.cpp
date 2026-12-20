@@ -103,6 +103,37 @@ void checks(Rules rules) {
     State state(fixture.path / L"state");
     state.save_repositories({repo});
     require(state.repositories() == std::vector<fs::path>{repo}, "catalog round trip");
+    const auto projects = fixture.path / L"projects";
+    const auto a = projects / L"first";
+    const auto b = projects / L"group" / L"second";
+    const auto nested = a / L"nested";
+    for (const auto& candidate : {a, b, nested}) write(candidate / L".git/config", "[core]\n");
+    require(discover(projects, {}, false).repositories == std::vector<fs::path>{a, b}, "parent-folder discovery");
+    require(discover(projects).repositories.size() == 3, "explicit nested discovery");
+    const auto old_dir = fixture.path / L"legacy-catalog";
+    write(old_dir / L"repositories.tsv", "RG-REPOSITORIES 1\n" + utf8(a.native()) + '\n' + utf8(b.native()) + '\n');
+    write(old_dir / L"watch-list.tsv", "RG-WATCH 1\n" + utf8(a.native()) + '\n');
+    State legacy(old_dir);
+    require(legacy.repositories() == std::vector<fs::path>{a, b} &&
+            legacy.watched_repositories() == std::vector<fs::path>{a}, "legacy catalog and watch migration");
+    legacy.save_watched_repositories({a, b});
+    require(legacy.watched_repositories() == std::vector<fs::path>{a, b}, "batch watch");
+    legacy.remove_repositories({a, b});
+    require(legacy.repositories().empty() && legacy.watched_repositories().empty() &&
+            is_repo(a) && is_repo(b), "batch removal persists without touching Git folders");
+    legacy.save_repositories({a, b});
+    require(legacy.watched_repositories().empty(), "rediscovery does not restore stale legacy watch");
+    std::vector<fs::path> many_repositories;
+    for (int i = 0; i < 32; ++i) {
+        const auto candidate = fixture.path / L"many" / std::to_wstring(i);
+        write(candidate / L".git/config", "[core]\n");
+        many_repositories.push_back(candidate);
+    }
+    legacy.save_watched_repositories(many_repositories);
+    State reopened(old_dir);
+    require(reopened.watched_repositories() == many_repositories, "watch choices persist beyond eight entries");
+    reopened.remove_repositories({many_repositories[5], many_repositories[20]});
+    require(reopened.watched_repositories().size() == 30, "removal beyond eight watches");
     require(!state.baseline(repo), "no implicit baseline");
     const auto first = scan(repo, rules);
     require(first.complete && first.snapshot.files.contains(narrow), "long Unicode path");
@@ -116,9 +147,27 @@ void checks(Rules rules) {
     const auto allowed = scan(repo, rules, {{external, false}});
     require(allowed.snapshot.files.contains(L"@ " + external.native()), "approved external file");
 
-    state.approve(repo, first);
+    {
+        auto spool = state.review_spool();
+        const auto record = spool.stage(first);
+        const auto preview = spool.load(record, true);
+        require(preview.complete && preview.snapshot.files.at(narrow).hash == first.snapshot.files.at(narrow).hash &&
+                preview.findings.size() == first.findings.size() && has_reason(preview, Reason::exact_blob),
+                "staged review preserves snapshot and findings");
+        require(!state.baseline(repo), "staging does not approve baseline");
+        state.approve(repo, spool.load(record, false));
+    }
+    const auto state_path = fixture.path / L"state";
+    require(std::ranges::none_of(fs::directory_iterator(state_path), [](const auto& entry) {
+        return entry.path().filename().native().starts_with(L".review-");
+    }), "review spool is deleted when closed");
     auto baseline = state.baseline(repo);
     require(baseline && baseline->files.at(L"AGENTS.md").shape == "A", "safe preview persisted");
+    state.save_watched_repositories({repo});
+    state.remove_repositories({repo});
+    require(state.repositories().empty() && state.watched_repositories().empty() && state.baseline(repo) &&
+            is_repo(repo), "removing catalog entries preserves baselines");
+    state.save_repositories({repo});
     for (const auto& entry : fs::directory_iterator(fixture.path / L"state")) {
         std::ifstream input(entry.path(), std::ios::binary);
         const std::string bytes((std::istreambuf_iterator<char>(input)), {});

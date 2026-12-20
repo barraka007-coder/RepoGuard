@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <thread>
 
@@ -17,7 +18,8 @@
 namespace {
 using namespace rg;
 enum Id { input_id = 100, add_id, find_id, run_id, stop_id, approve_id, access_id, theme_id, language_id,
-          repo_id, findings_id, watch_id, watch_status_id, browse_id, launch_id, settings_id, github_id, github_token_id, startup_id };
+          repo_id, findings_id, watch_id, watch_status_id, browse_id, launch_id, settings_id, github_id, github_token_id, startup_id,
+          watched_id, unwatch_id, remove_id, watch_folder_id };
 constexpr UINT worker_done = WM_APP + 1;
 constexpr UINT watch_notice = WM_APP + 2;
 constexpr UINT guard_notice = WM_APP + 3;
@@ -25,28 +27,45 @@ constexpr UINT agent_exit = WM_APP + 4;
 constexpr UINT tray_notice = WM_APP + 5;
 constexpr UINT show_existing = WM_APP + 6;
 constexpr UINT watch_delay_ms = 150;
-constexpr size_t watch_limit = 8;
 enum class Status {
     ready, running, discovered, discovery_partial, scanned, canceled, failed, approved,
     invalid_path, missing_repo, picker_failed, agent_needed, agent_saved, agent_invalid,
     guard_ready, guard_denied, guard_changed, agent_started, agent_busy, session_alert, session_gap,
-    remote_ready, remote_saved, token_saved, token_invalid, startup_saved
+    remote_ready, remote_saved, token_saved, token_invalid, startup_saved, watch_changed, repositories_removed, watch_partial, watch_unavailable,
+    batch_ready, batch_incomplete, batch_changed, batch_storage_failed, batch_saved, batch_save_stopped
 };
 struct Repo {
     fs::path path;
     std::set<Approval> approvals;
     std::optional<SYSTEMTIME> last;
     size_t added = 0, changed = 0, findings = 0;
-    bool complete = true;
+    bool complete = true, baseline_saved = false;
     std::shared_ptr<DirectoryWatch> watch;
     WPARAM watch_token = 0;
     std::optional<WatchNotice> notice;
     std::wstring noticed_path;
     std::optional<Snapshot> observed;
+    ULONGLONG scan_at = 0;
     bool pending = false, stale = false, manual_watch = false;
     std::set<std::string> notified;
 
     explicit Repo(fs::path repository) : path(std::move(repository)) {}
+};
+struct PreparedWatch {
+    fs::path path;
+    WPARAM token{};
+    std::shared_ptr<DirectoryWatch> watch;
+};
+struct BatchItem {
+    fs::path path;
+    std::shared_ptr<DirectoryWatch> watch;
+    WPARAM token{};
+    std::optional<uint64_t> revision;
+    std::optional<StagedReview> review;
+    size_t files = 0, findings = 0, changes = 0;
+    bool indicator = false, suspicious = false;
+
+    bool current() const { return revision && watch->revision() == revision; }
 };
 struct Work {
     Status status = Status::failed;
@@ -58,18 +77,34 @@ struct Work {
     bool launching = false, launch_after_settings = false, session_scan = false;
     WPARAM guard_token = 0;
     fs::path scanned_path;
+    std::optional<bool> baseline_exists;
     bool github_prompt = false;
     std::optional<GitHubTarget> hint;
     std::optional<GitHubReport> remote;
     GitHubGet transport;
+    std::vector<PreparedWatch> prepared_watches;
+    bool watches_saved = false;
+    bool batch_prepare = false, batch_apply = false;
+    std::vector<BatchItem> batch;
+    std::shared_ptr<ReviewSpool> spool;
+    std::optional<size_t> batch_detail_target;
+    fs::path batch_issue;
+    std::vector<fs::path> saved_baselines;
+    size_t requested_baselines = 0;
 };
-struct Row { Finding finding; std::wstring old_path; };
+struct Row {
+    Finding finding;
+    std::wstring old_path;
+    std::optional<size_t> batch;
+    bool summary = false;
+};
 
 class Window {
     HWND window_{}, input_{}, list_{}, findings_{}, detail_{}, status_{}, watch_status_{};
     HWND add_{}, find_{}, run_{}, stop_{}, approve_{}, access_{}, language_{}, theme_{}, watch_button_{};
-    HWND title_{}, repos_label_{}, findings_label_{}, detail_label_{}, browse_{}, launch_{};
-    HWND github_button_{};
+    HWND title_{}, version_{}, repos_label_{}, findings_label_{}, detail_label_{}, browse_{}, launch_{};
+    HWND watched_list_{}, watched_label_{}, unwatch_button_{}, remove_button_{}, selection_list_{};
+    HWND github_button_{}, watch_folder_{};
     HMENU menu_bar_{}, settings_menu_{};
     Tray tray_;
     UINT taskbar_restart_{};
@@ -91,6 +126,7 @@ class Window {
     bool guard_report_ = false, session_gap_ = false;
     HBRUSH background_{}, panel_{};
     HFONT font_{}, title_font_{};
+    int title_width_{};
     UINT dpi_ = 96;
     bool cs_ = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CZECH;
     bool dark_ = false, closing_ = false, reviewing_ = false, observed_comparison_ = false;
@@ -98,11 +134,19 @@ class Window {
     std::optional<State> store_;
     std::vector<Repo> repos_;
     std::optional<Scan> report_;
+    std::vector<BatchItem> batch_;
+    std::shared_ptr<ReviewSpool> batch_spool_;
+    std::optional<size_t> batch_open_;
+    std::optional<Scan> batch_detail_;
+    Status batch_status_ = Status::ready;
+    fs::path batch_issue_;
+    size_t batch_saved_ = 0, batch_total_ = 0;
     std::vector<Row> rows_;
     std::jthread worker_;
     Work work_;
     int active_ = -1;
-    UINT_PTR next_token_ = 0, watch_timer_ = 0;
+    std::atomic<UINT_PTR> next_token_ = 0;
+    UINT_PTR watch_timer_ = 0;
 
     Repo* active_repo() { return active_ < 0 ? nullptr : &repos_[static_cast<size_t>(active_)]; }
     const Repo* active_repo() const { return active_ < 0 ? nullptr : &repos_[static_cast<size_t>(active_)]; }
@@ -174,9 +218,21 @@ class Window {
             0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         title_font_ = CreateFontW(-px(28), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        title_ = control(L"STATIC", SS_LEFT);
+        constexpr wchar_t name[] = L"RepoGuard";
+        title_ = control(L"STATIC", SS_LEFT | SS_CENTERIMAGE);
         SendMessageW(title_, WM_SETFONT, reinterpret_cast<WPARAM>(title_font_), TRUE);
-        SetWindowTextW(title_, L"RepoGuard");
+        SetWindowTextW(title_, name);
+        version_ = control(L"STATIC", SS_LEFT | SS_CENTERIMAGE);
+        SetWindowTextW(version_, RG_VERSION);
+        title_width_ = px(140);
+        if (const auto dc = GetDC(window_)) {
+            const auto previous = SelectObject(dc, title_font_);
+            SIZE size{};
+            if (GetTextExtentPoint32W(dc, name, static_cast<int>(std::size(name) - 1), &size))
+                title_width_ = size.cx + px(2);
+            if (previous) SelectObject(dc, previous);
+            ReleaseDC(window_, dc);
+        }
         theme_ = control(L"BUTTON", WS_TABSTOP, theme_id);
         language_ = control(L"BUTTON", WS_TABSTOP, language_id);
         input_ = control(L"EDIT", WS_TABSTOP | ES_AUTOHSCROLL, input_id, WS_EX_CLIENTEDGE);
@@ -184,9 +240,16 @@ class Window {
         browse_ = control(L"BUTTON", WS_TABSTOP, browse_id);
         add_ = control(L"BUTTON", WS_TABSTOP, add_id);
         find_ = control(L"BUTTON", WS_TABSTOP, find_id);
+        watch_folder_ = control(L"BUTTON", WS_TABSTOP, watch_folder_id);
         repos_label_ = control(L"STATIC", SS_LEFT);
-        list_ = control(L"LISTBOX", LBS_NOTIFY | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT,
-                        repo_id, WS_EX_CLIENTEDGE);
+        const auto repo_style = LBS_NOTIFY | LBS_EXTENDEDSEL | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT;
+        list_ = control(L"LISTBOX", repo_style, repo_id, WS_EX_CLIENTEDGE);
+        watch_button_ = control(L"BUTTON", WS_TABSTOP, watch_id);
+        remove_button_ = control(L"BUTTON", WS_TABSTOP, remove_id);
+        watched_label_ = control(L"STATIC", SS_LEFT);
+        watched_list_ = control(L"LISTBOX", repo_style, watched_id, WS_EX_CLIENTEDGE);
+        unwatch_button_ = control(L"BUTTON", WS_TABSTOP, unwatch_id);
+        selection_list_ = list_;
         findings_label_ = control(L"STATIC", SS_LEFT);
         findings_ = control(L"LISTBOX", LBS_NOTIFY | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT,
                             findings_id, WS_EX_CLIENTEDGE);
@@ -198,7 +261,6 @@ class Window {
         access_ = control(L"BUTTON", WS_TABSTOP, access_id);
         approve_ = control(L"BUTTON", WS_TABSTOP, approve_id);
         status_ = control(L"STATIC", SS_LEFT);
-        watch_button_ = control(L"BUTTON", WS_TABSTOP, watch_id);
         watch_status_ = control(L"STATIC", SS_LEFT, watch_status_id);
         launch_ = control(L"BUTTON", WS_TABSTOP, launch_id);
         github_button_ = control(L"BUTTON", WS_TABSTOP, github_id);
@@ -217,7 +279,10 @@ class Window {
         catch (const Failed&) {}
         try {
             store_.emplace();
-            for (const auto& path : store_->repositories()) repos_.emplace_back(path);
+            for (auto& entry : store_->catalog()) {
+                auto& repo = repos_.emplace_back(std::move(entry.path));
+                repo.manual_watch = entry.watched;
+            }
         } catch (const Failed&) { status_value_ = Status::failed; }
         captions();
         repository_list();
@@ -239,13 +304,18 @@ class Window {
                         t(L"Start at Windows sign-in", L"Spouštět při přihlášení do Windows"));
             DrawMenuBar(window_);
         }
-        SetWindowTextW(add_, t(L"Add repository", L"Přidat repozitář"));
+        SetWindowTextW(add_, t(L"Add repositories", L"Přidat repozitáře"));
         SetWindowTextW(find_, t(L"Find in folder", L"Hledat ve složce"));
+        SetWindowTextW(watch_folder_, t(L"Watch folder", L"Sledovat složku"));
         SetWindowTextW(run_, t(L"Scan", L"Zkontrolovat"));
         SetWindowTextW(stop_, t(L"Cancel", L"Přerušit"));
         SetWindowTextW(approve_, t(L"Approve baseline", L"Schválit výchozí stav"));
         SetWindowTextW(access_, t(L"Authorize path", L"Povolit cestu"));
-        SetWindowTextW(repos_label_, t(L"Repositories", L"Repozitáře"));
+        SetWindowTextW(repos_label_, t(L"Found repositories", L"Nalezené repozitáře"));
+        SetWindowTextW(watched_label_, t(L"Watched repositories", L"Sledované repozitáře"));
+        SetWindowTextW(watch_button_, t(L"Watch", L"Sledovat"));
+        SetWindowTextW(remove_button_, t(L"Remove", L"Odebrat"));
+        SetWindowTextW(unwatch_button_, t(L"Stop watching", L"Ukončit sledování"));
         if (!remote_report_) SetWindowTextW(findings_label_, t(L"Local findings and changes", L"Místní nálezy a změny"));
         SetWindowTextW(detail_label_, t(L"Details and masked preview", L"Podrobnosti a maskovaný náhled"));
         SetWindowTextW(language_, t(L"Čeština", L"English"));
@@ -261,7 +331,8 @@ class Window {
         panel_ = CreateSolidBrush(dark_ ? RGB(38, 44, 54) : RGB(255, 255, 255));
         const BOOL active = dark_;
         DwmSetWindowAttribute(window_, 20, &active, sizeof active);
-        for (auto hwnd : {add_, find_, run_, stop_, approve_, access_, watch_button_, launch_, github_button_, theme_, language_, input_, browse_, list_, findings_, detail_})
+        for (auto hwnd : {add_, find_, watch_folder_, run_, stop_, approve_, access_, watch_button_, unwatch_button_, remove_button_, launch_, github_button_,
+                          theme_, language_, input_, browse_, list_, watched_list_, findings_, detail_})
             SetWindowTheme(hwnd, dark_ ? L"DarkMode_Explorer" : nullptr, nullptr);
         RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
@@ -274,55 +345,122 @@ class Window {
         const int right_w = right - split_x;
         const int content = px(118), bottom = height - px(105);
         const int middle = content + (bottom - content) * 47 / 100;
-        move(title_, edge, px(12), px(175), px(38));
-        const int tool = px(125);
-        move(github_button_, right - 4 * tool - 3 * gap, edge, tool, row);
-        move(launch_, right - 3 * tool - 2 * gap, edge, tool, row);
-        move(theme_, right - 2 * tool - gap, edge, tool, row);
-        move(language_, right - tool, edge, tool, row);
-        const int browse_left = right - 2 * (button + gap) - px(102);
+        const int language_width = px(94), theme_width = px(110), launch_width = px(118), github_width = px(155);
+        const int language_left = right - language_width;
+        const int theme_left = language_left - gap - theme_width;
+        const int launch_left = theme_left - gap - launch_width;
+        const int github_left = launch_left - gap - github_width;
+        const int version_left = edge + title_width_ + gap;
+        move(title_, edge, px(12), title_width_, px(38));
+        move(version_, version_left, px(12), std::max(0, github_left - gap - version_left), px(38));
+        move(github_button_, github_left, edge, github_width, row);
+        move(launch_, launch_left, edge, launch_width, row);
+        move(theme_, theme_left, edge, theme_width, row);
+        move(language_, language_left, edge, language_width, row);
+        const int browse_left = right - 3 * (button + gap) - px(102);
         move(input_, edge, px(60), browse_left - edge - gap, row);
         move(browse_, browse_left, px(60), px(102), row);
-        move(add_, right - 2 * button - gap, px(60), button, row);
-        move(find_, right - button, px(60), button, row);
+        move(add_, right - 3 * button - 2 * gap, px(60), button, row);
+        move(find_, right - 2 * button - gap, px(60), button, row);
+        move(watch_folder_, right - button, px(60), button, row);
         move(repos_label_, edge, px(97), repo_w, px(20));
         move(findings_label_, split_x, px(97), right_w, px(20));
-        move(list_, edge, content, repo_w, bottom - content);
+        const int actions = content + (bottom - content - row - px(31)) / 2;
+        const int action_width = (repo_w - gap) / 2;
+        move(list_, edge, content, repo_w, actions - content - gap);
+        move(watch_button_, edge, actions, action_width, row);
+        move(remove_button_, edge + action_width + gap, actions, repo_w - action_width - gap, row);
+        move(watched_label_, edge, actions + row + gap, repo_w, px(20));
+        const int watched_top = actions + row + gap + px(21);
+        move(watched_list_, edge, watched_top, repo_w, bottom - watched_top);
         move(findings_, split_x, content, right_w, middle - content);
         move(detail_label_, split_x, middle + gap, right_w, px(20));
         move(detail_, split_x, middle + gap + px(21), right_w, bottom - middle - gap - px(21));
         move(run_, edge, bottom + gap, px(108), row);
         move(stop_, edge + px(108) + gap, bottom + gap, px(90), row);
-        move(watch_button_, edge + px(198) + 2 * gap, bottom + gap, px(132), row);
+        move(unwatch_button_, edge + px(198) + 2 * gap, bottom + gap, px(140), row);
         move(approve_, right - px(166), bottom + gap, px(166), row);
         move(access_, right - px(166) - button - gap, bottom + gap, button, row);
         move(status_, edge, height - px(54), usable, px(24));
         move(watch_status_, edge, height - px(30), usable, px(24));
     }
-    void repository_list() {
-        SendMessageW(list_, LB_RESETCONTENT, 0, 0);
-        for (const auto& repo : repos_) {
-            const auto label = repository_label(repo);
-            SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+    HWND pane(const Repo& repo) const {
+        return repo.watch || repo.manual_watch || repo.path == session_repo_ ? watched_list_ : list_;
+    }
+    std::vector<size_t> selection() const {
+        const auto count = SendMessageW(selection_list_, LB_GETSELCOUNT, 0, 0);
+        if (count <= 0) return {};
+        std::vector<int> rows(static_cast<size_t>(count));
+        const auto selected = SendMessageW(selection_list_, LB_GETSELITEMS, rows.size(), reinterpret_cast<LPARAM>(rows.data()));
+        std::vector<size_t> result;
+        for (LRESULT i = 0; i < selected; ++i) {
+            const auto index = SendMessageW(selection_list_, LB_GETITEMDATA, rows[static_cast<size_t>(i)], 0);
+            if (index >= 0 && static_cast<size_t>(index) < repos_.size()) result.push_back(static_cast<size_t>(index));
         }
-        SendMessageW(list_, LB_SETHORIZONTALEXTENT, px(2400), 0);
-        if (active_ >= 0) SendMessageW(list_, LB_SETCURSEL, active_, 0);
+        return result;
+    }
+    void repository_list(const std::vector<size_t>& selected) {
+        const auto previous_focus = selection_list_;
+        if (!selected.empty()) selection_list_ = pane(repos_.at(selected.front()));
+        const std::set<size_t> selected_rows(selected.begin(), selected.end());
+        for (const auto list : {list_, watched_list_}) {
+            const auto top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+            SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            LRESULT first_selected = LB_ERR;
+            for (size_t i = 0; i < repos_.size(); ++i) {
+                if (pane(repos_[i]) != list) continue;
+                const auto label = repository_label(repos_[i]);
+                const auto row = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                if (row < 0) continue;
+                SendMessageW(list, LB_SETITEMDATA, row, i);
+                if (list == selection_list_ && selected_rows.contains(i)) {
+                    SendMessageW(list, LB_SETSEL, TRUE, row);
+                    if (first_selected == LB_ERR) first_selected = row;
+                }
+            }
+            SendMessageW(list, LB_SETHORIZONTALEXTENT, px(2400), 0);
+            SendMessageW(list, LB_SETTOPINDEX, top, 0);
+            if (first_selected != LB_ERR) {
+                SendMessageW(list, LB_SETCARETINDEX, first_selected, FALSE);
+                SendMessageW(list, LB_SETANCHORINDEX, first_selected, 0);
+            }
+            SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(list, nullptr, TRUE);
+        }
+        if (selection_list_ != previous_focus && GetFocus() == previous_focus) SetFocus(selection_list_);
         update();
     }
+    void repository_list() { repository_list(selection()); }
     std::wstring repository_label(const Repo& repo) const {
         std::wstring label;
         if (repo.watch && repo.stale) label = t(L"[Change] ", L"[Změna] ");
-        else if (repo.watch) label = t(L"[Watching] ", L"[Sledováno] ");
+        else if (repo.manual_watch && !repo.watch) label = t(L"[Unavailable] ", L"[Nedostupný] ");
         else if (repo.notice == WatchNotice::stopped) label = t(L"[Watch stopped] ", L"[Sledování ukončeno] ");
+        if (repo.baseline_saved) label += L"✓ ";
         return label + safe_display(repo.path.native());
     }
     void refresh_repo(size_t index) {
-        const auto top = SendMessageW(list_, LB_GETTOPINDEX, 0, 0);
-        const auto label = repository_label(repos_[index]);
-        SendMessageW(list_, LB_DELETESTRING, index, 0);
-        SendMessageW(list_, LB_INSERTSTRING, index, reinterpret_cast<LPARAM>(label.c_str()));
-        if (active_ >= 0) SendMessageW(list_, LB_SETCURSEL, active_, 0);
-        SendMessageW(list_, LB_SETTOPINDEX, static_cast<WPARAM>(top), 0);
+        const auto list = pane(repos_[index]);
+        const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
+        for (LRESULT row = 0; row < count; ++row) {
+            if (SendMessageW(list, LB_GETITEMDATA, row, 0) != static_cast<LRESULT>(index)) continue;
+            const auto top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+            const auto caret = SendMessageW(list, LB_GETCARETINDEX, 0, 0);
+            const auto anchor = SendMessageW(list, LB_GETANCHORINDEX, 0, 0);
+            const bool selected = SendMessageW(list, LB_GETSEL, row, 0) > 0;
+            const auto label = repository_label(repos_[index]);
+            SendMessageW(list, LB_DELETESTRING, row, 0);
+            const auto inserted = SendMessageW(list, LB_INSERTSTRING, row, reinterpret_cast<LPARAM>(label.c_str()));
+            if (inserted < 0) break;
+            SendMessageW(list, LB_SETITEMDATA, inserted, index);
+            SendMessageW(list, LB_SETSEL, selected, inserted);
+            if (caret >= 0) SendMessageW(list, LB_SETCARETINDEX, caret, FALSE);
+            if (anchor >= 0) SendMessageW(list, LB_SETANCHORINDEX, anchor, 0);
+            SendMessageW(list, LB_SETTOPINDEX, top, 0);
+            return;
+        }
+        repository_list();
     }
     const Row* selected_row() const {
         const auto i = SendMessageW(findings_, LB_GETCURSEL, 0, 0);
@@ -363,8 +501,20 @@ class Window {
     void show_detail() {
         std::wstring text;
         if (remote_report_) text = remote_summary(true) + L"\r\n\r\n";
-        if (const auto* row = selected_row()) {
+        if (const auto* row = selected_row(); row && row->summary) {
+            const auto& item = batch_[*row->batch];
+            text = safe_display(item.path.native()) + L"\r\n\r\n" + std::to_wstring(item.files) +
+                t(L" files fingerprinted", L" souborů opatřeno otiskem") + L" · " +
+                std::to_wstring(item.findings) + t(L" findings", L" nálezů") + L" · " +
+                std::to_wstring(item.changes) + t(L" changes", L" změn") + L"\r\n\r\n";
+            if (item.review)
+                text += t(L"Double-click this repository or press Enter to view its findings.",
+                          L"Podrobnosti otevřete dvojklikem na repozitář nebo klávesou Enter.");
+            else text += t(L"Review this repository separately to resolve the inspection gap.",
+                           L"Kvůli neúplné kontrole prověřte tento repozitář samostatně.");
+        } else if (row) {
             const auto& item = row->finding;
+            if (row->batch) text += safe_display(batch_[*row->batch].path.native()) + L"\r\n\r\n";
             text += safe_display(item.path) + L"\r\n" + level(item.level) + L"\r\n" + reason(item.reason) + L"\r\n";
             if (!item.rule.empty()) text += safe_display(wide(item.rule)) + L"\r\n";
             if (!row->old_path.empty())
@@ -373,7 +523,7 @@ class Window {
                 const auto it = snapshot.files.find(path);
                 return it == snapshot.files.end() ? nullptr : &it->second;
             };
-            if (const auto* scan = displayed_scan()) {
+            if (const auto* scan = row->batch && batch_detail_ ? &*batch_detail_ : displayed_scan()) {
                 const auto& previous_path = row->old_path.empty() ? item.path : row->old_path;
                 if (scan->previous) {
                     preview(text, lookup(*scan->previous, previous_path),
@@ -389,29 +539,76 @@ class Window {
         SetWindowTextW(detail_, text.c_str());
         update();
     }
+    void append_rows(const Scan& scan, std::optional<size_t> batch = {}) {
+        const auto first = rows_.size();
+        for (const auto& finding : scan.findings) rows_.push_back({finding, {}, batch});
+        std::ranges::stable_sort(rows_.begin() + static_cast<ptrdiff_t>(first), rows_.end(), {},
+                                [](const Row& row) { return row.finding.level; });
+        for (const auto& item : scan.changes)
+            rows_.push_back({{Level::change, item.reason, item.path, {}, {}, false}, item.old_path, batch});
+    }
     void render() {
         rows_.clear();
         SendMessageW(findings_, LB_RESETCONTENT, 0, 0);
         SetWindowTextW(findings_label_, remote_report_ ?
-            t(L"GitHub findings and changes", L"Nálezy a změny z GitHubu") :
+            t(L"GitHub findings and changes", L"Nálezy a změny z GitHubu") : !batch_.empty() ?
+            t(L"Findings from the selected repositories", L"Nálezy vybraných repozitářů") :
             t(L"Local findings and changes", L"Místní nálezy a změny"));
-        if (const auto* scan = displayed_scan()) {
-            for (const auto& finding : scan->findings) rows_.push_back({finding, {}});
-            std::ranges::stable_sort(rows_, {}, [](const Row& row) { return row.finding.level; });
-            for (const auto& item : scan->changes)
-                rows_.push_back({{Level::change, item.reason, item.path, {}, {}, false}, item.old_path});
-            for (const auto& row : rows_) {
-                const auto& item = row.finding;
-                auto label = std::wstring(level(item.level)) + L"  |  " + safe_display(item.path);
-                if (item.level == Level::change) label += L"  |  " + std::wstring(reason(item.reason));
-                SendMessageW(findings_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (const auto* scan = displayed_scan()) append_rows(*scan);
+        size_t selected = 0;
+        for (size_t i = 0; i < batch_.size(); ++i) {
+            rows_.push_back({{Level::change, Reason::added, {}, {}, {}, false}, {}, i, true});
+            if (batch_open_ == i && batch_detail_) {
+                selected = rows_.size() - 1;
+                append_rows(*batch_detail_, i);
             }
         }
+        for (const auto& row : rows_) {
+            std::wstring label;
+            if (row.summary) {
+                const auto& item = batch_[*row.batch];
+                label = safe_display(item.path.filename().native()) + L"  |  " +
+                    std::to_wstring(item.findings) + t(L" findings", L" nálezů") + L"  |  " +
+                    std::to_wstring(item.changes) + t(L" changes", L" změn");
+                if (!item.review || !item.review->complete) label += t(L"  |  Incomplete", L"  |  Neúplná kontrola");
+                if (item.indicator) label += t(L"  |  Indicator", L"  |  Bezpečnostní indikátor");
+                else if (item.suspicious) label += t(L"  |  Suspicious", L"  |  Podezření");
+            } else {
+                const auto& item = row.finding;
+                if (row.batch) label = L"    ";
+                label += std::wstring(level(item.level)) + L"  |  " + safe_display(item.path);
+                if (item.level == Level::change) label += L"  |  " + std::wstring(reason(item.reason));
+            }
+            SendMessageW(findings_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        }
         SendMessageW(findings_, LB_SETHORIZONTALEXTENT, px(2400), 0);
-        if (!rows_.empty()) SendMessageW(findings_, LB_SETCURSEL, 0, 0);
+        if (!rows_.empty()) SendMessageW(findings_, LB_SETCURSEL, selected, 0);
         show_detail();
     }
     std::wstring status_text() const {
+        if (!worker_.joinable()) {
+            const auto location = batch_issue_.empty() ? std::wstring{} : L" · " + safe_display(batch_issue_.native());
+            switch (batch_status_) {
+            case Status::batch_ready:
+                return std::to_wstring(batch_.size()) + t(L" repositories ready for review. Select Confirm baselines to save.",
+                                                          L" repozitářů čeká na přezkoumání. Poté zvolte Potvrdit výchozí stavy.");
+            case Status::batch_incomplete:
+                return t(L"Batch inspection is incomplete. Check the indicated repository separately.",
+                         L"Hromadná kontrola je neúplná. Prověřte uvedený repozitář samostatně.") + location;
+            case Status::batch_changed:
+                return t(L"A repository changed during review. Prepare the baselines again.",
+                         L"Repozitář se během kontroly změnil. Připravte výchozí stavy znovu.") + location;
+            case Status::batch_storage_failed:
+                return t(L"The review could not be stored or read. Check free disk space and access to local state.",
+                         L"Přehled se nepodařilo uložit nebo načíst. Ověřte volné místo na disku a přístup k místnímu úložišti.") + location;
+            case Status::batch_saved:
+            case Status::batch_save_stopped:
+                return std::to_wstring(batch_saved_) + L" / " + std::to_wstring(batch_total_) +
+                    (batch_status_ == Status::batch_saved ? t(L" baselines saved.", L" výchozích stavů uloženo.") :
+                     t(L" baselines saved before the operation stopped.", L" výchozích stavů uloženo před přerušením.")) + location;
+            default: break;
+            }
+        }
         switch (status_value_) {
         case Status::remote_ready: return remote_summary(false);
         case Status::remote_saved: return remote_summary(false) + t(L" · baseline saved", L" · výchozí stav uložen");
@@ -422,9 +619,16 @@ class Window {
         case Status::canceled: return t(L"Operation canceled.", L"Operace byla přerušena.");
         case Status::failed: return t(L"Operation failed. Check path, available rules and local state.", L"Operace selhala. Zkontrolujte cestu, pravidla a místní úložiště.");
         case Status::invalid_path: return t(L"Choose an existing local folder below the drive root.", L"Vyberte existující místní složku pod kořenem disku.");
-        case Status::missing_repo: return t(L"Git repository not found. Use Find in folder to search subfolders.", L"Repozitář Gitu nebyl nalezen. Podadresáře prověříte tlačítkem Hledat ve složce.");
+        case Status::missing_repo: return t(L"No Git repositories were found in this folder.", L"V této složce nebyly nalezeny žádné repozitáře Gitu.");
         case Status::picker_failed: return t(L"The folder dialog could not open. You can enter the full path.", L"Výběr složky se nepodařilo otevřít. Úplnou cestu můžete zadat ručně.");
-        case Status::discovered: return t(L"Discovery complete. Select a repository.", L"Hledání dokončeno. Vyberte repozitář.");
+        case Status::discovered: return t(L"Discovery complete. Use Ctrl or Shift to select more repositories.",
+                                          L"Hledání dokončeno. Pro výběr více repozitářů použijte Ctrl nebo Shift.");
+        case Status::watch_changed: return t(L"Watched repositories updated.", L"Seznam sledovaných repozitářů byl aktualizován.");
+        case Status::repositories_removed: return t(L"Selected repositories were removed from the list.", L"Vybrané repozitáře byly odebrány ze seznamu.");
+        case Status::watch_partial: return t(L"Watching available repositories. Some locations could not be inspected or watched.",
+                                             L"Sledují se dostupné repozitáře. Některé složky se nepodařilo prohledat nebo sledovat.");
+        case Status::watch_unavailable: return t(L"A selected repository is unavailable. Check the folder and try again.",
+                                                 L"Některý vybraný repozitář není dostupný. Zkontrolujte složku a zkuste to znovu.");
         case Status::discovery_partial: return t(L"Discovery reached a limit or skipped an inaccessible folder.", L"Hledání dosáhlo limitu nebo přeskočilo nepřístupnou složku.");
         case Status::agent_needed: return t(L"Choose a standalone Codex CLI in Settings.", L"V Nastavení vyberte samostatné CLI Codex.");
         case Status::agent_saved: return t(L"Codex CLI path and fingerprint saved.", L"Cesta a otisk CLI Codex byly uloženy.");
@@ -438,7 +642,11 @@ class Window {
         case Status::approved: return t(L"Baseline saved. It describes the reviewed scan.", L"Výchozí stav byl uložen podle přezkoumané kontroly.");
         default: break;
         }
-        if (active_ < 0) return t(L"Choose a local path to get started.", L"Začněte zadáním místní cesty.");
+        if (active_ < 0) {
+            if (SendMessageW(selection_list_, LB_GETSELCOUNT, 0, 0) > 1)
+                return t(L"Multiple repositories selected.", L"Je vybráno více repozitářů.");
+            return t(L"Choose a folder or select a repository.", L"Zvolte složku nebo vyberte repozitář.");
+        }
         const auto& repo = repos_[static_cast<size_t>(active_)];
         if (!repo.last) return t(L"No scan in this session.", L"V této relaci zatím neproběhla kontrola.");
         wchar_t time[32]{};
@@ -451,22 +659,29 @@ class Window {
     }
     void update() const {
         const bool busy = worker_.joinable();
-        for (auto hwnd : {add_, find_, list_, input_, browse_}) EnableWindow(hwnd, !busy);
+        for (auto hwnd : {add_, find_, watch_folder_, list_, watched_list_, input_, browse_}) EnableWindow(hwnd, !busy);
         EnableWindow(run_, !busy && active_ >= 0);
         EnableWindow(stop_, busy && !worker_.get_stop_token().stop_requested());
         const auto* repo = active_repo();
         const bool remote_approval = remote_report_ && remote_report_->scan.complete && !remote_report_->commit.empty() &&
             !remote_reviewed_ && remote_report_->previous_commit != remote_report_->commit;
-        EnableWindow(approve_, !busy && (remote_report_ ? remote_approval :
-            repo && !repo->stale && report_ && report_->complete && !guard_report_));
-        SetWindowTextW(approve_, remote_report_ ? t(L"Approve GitHub state", L"Schválit stav GitHubu") :
+        const auto selected = selection();
+        const bool multiple_watched = selection_list_ == watched_list_ && selected.size() > 1;
+        EnableWindow(approve_, !busy && (multiple_watched || (remote_report_ ? remote_approval :
+            repo && !repo->stale && report_ && report_->complete && !guard_report_)));
+        SetWindowTextW(approve_, multiple_watched ?
+            (batch_status_ == Status::batch_ready ? t(L"Confirm baselines", L"Potvrdit výchozí stavy") :
+                                                   t(L"Approve baselines", L"Schválit výchozí stavy")) :
+            remote_report_ ? t(L"Approve GitHub state", L"Schválit stav GitHubu") :
             t(L"Approve baseline", L"Schválit výchozí stav"));
-        EnableWindow(github_button_, !busy && !reviewing_ && store_.has_value());
-        const bool watching = repo && (repo->watch || repo->manual_watch);
-        EnableWindow(watch_button_, repo && (!busy || watching) && repo->path != session_repo_);
+        const bool can_edit = !busy && !selected.empty() && std::ranges::none_of(selected, [&](size_t index) {
+            return repos_[index].path == session_repo_;
+        });
+        EnableWindow(github_button_, !busy && !reviewing_ && store_.has_value() && selected.size() <= 1);
+        EnableWindow(watch_button_, can_edit && selection_list_ == list_);
+        EnableWindow(unwatch_button_, can_edit && selection_list_ == watched_list_);
+        EnableWindow(remove_button_, can_edit);
         EnableWindow(launch_, repo && !busy && !reviewing_);
-        SetWindowTextW(watch_button_, watching ? t(L"Stop watching", L"Ukončit sledování") :
-            t(L"Watch", L"Sledovat"));
         const auto* row = selected_row();
         EnableWindow(access_, !busy && !remote_report_ && repo && repo->path != session_repo_ && row && row->finding.authorize.has_value());
         const auto status = status_text();
@@ -538,7 +753,12 @@ class Window {
         work_ = {};
         status_value_ = Status::running;
         worker_ = std::jthread([this, task = std::move(task)](std::stop_token stop) mutable {
-            try { task(stop, work_); checkpoint(stop); }
+            try {
+                task(stop, work_);
+                if (!work_.watches_saved && !work_.batch_apply && work_.status != Status::discovered &&
+                    work_.status != Status::discovery_partial)
+                    checkpoint(stop);
+            }
             catch (const Canceled&) { work_.status = Status::canceled; }
             catch (...) { work_.status = Status::failed; }
             PostMessageW(window_, worker_done, 0, 0);
@@ -551,33 +771,33 @@ class Window {
             watch_timer_ = 0;
         }
     }
-    Repo* pending_repo() {
-        auto* repo = active_repo();
-        if (repo && repo->watch && repo->pending) return repo;
-        const auto found = std::ranges::find_if(repos_, [](const Repo& item) { return item.watch && item.pending; });
-        return found == repos_.end() ? nullptr : &*found;
+    void queue_watch(Repo& repo) {
+        if (!repo.pending) {
+            repo.scan_at = GetTickCount64() + watch_delay_ms;
+            repo.pending = true;
+        }
     }
-    void save_watches() const {
-        if (!store_) return;
-        std::vector<fs::path> paths;
-        for (const auto& repo : repos_) if (repo.manual_watch) paths.push_back(repo.path);
-        store_->save_watched_repositories(paths);
+    Repo* pending_repo() {
+        const auto* active = active_repo();
+        Repo* next = nullptr;
+        for (auto& repo : repos_) {
+            if (!repo.watch || !repo.pending) continue;
+            if (!next || repo.scan_at < next->scan_at || (repo.scan_at == next->scan_at && &repo == active))
+                next = &repo;
+        }
+        return next;
     }
     void restore_watches() {
-        if (!store_) return;
-        try {
-            for (const auto& path : store_->watched_repositories()) {
-                auto repo = std::ranges::find(repos_, path, &Repo::path);
-                if (repo == repos_.end()) continue;
-                repo->manual_watch = true;
-                try {
-                    if (!is_repo(path)) continue;
-                    repo->watch_token = ++next_token_;
-                    repo->watch = std::make_shared<DirectoryWatch>(path, window_, watch_notice, repo->watch_token);
-                    repo->pending = repo->stale = true;
-                } catch (const Failed&) { repo->notice = WatchNotice::stopped; }
-            }
-        } catch (const Failed&) { status_value_ = Status::failed; }
+        for (auto& repo : repos_) {
+            if (!repo.manual_watch) continue;
+            try {
+                if (!is_repo(repo.path)) continue;
+                repo.watch_token = ++next_token_;
+                repo.watch = std::make_shared<DirectoryWatch>(repo.path, window_, watch_notice, repo.watch_token);
+                queue_watch(repo);
+                repo.stale = true;
+            } catch (const Failed&) { repo.notice = WatchNotice::stopped; }
+        }
         repository_list();
         schedule_watch_scan();
         update();
@@ -598,63 +818,191 @@ class Window {
         }
     }
     void schedule_watch_scan() {
+        if (closing_ || reviewing_ || worker_.joinable() || watch_timer_) return;
         auto* repo = pending_repo();
-        if (closing_ || reviewing_ || worker_.joinable() || watch_timer_ ||
-            !repo || !repo->watch || !repo->pending) return;
-        watch_timer_ = SetTimer(window_, ++next_token_, watch_delay_ms, nullptr);
-        if (!watch_timer_) scan_now(true, repo);
+        if (!repo) return;
+        const auto now = GetTickCount64();
+        const auto delay = repo->scan_at > now ? static_cast<UINT>(repo->scan_at - now) : 1;
+        watch_timer_ = SetTimer(window_, ++next_token_, delay, nullptr);
+        if (!watch_timer_) {
+            status_value_ = Status::failed;
+            update();
+        }
     }
     void watch_timer(UINT_PTR token) {
         if (!watch_timer_ || token != watch_timer_) return;
         cancel_watch_timer();
-        if (auto* repo = pending_repo(); !closing_ && !reviewing_ && !worker_.joinable() && repo)
-            scan_now(true, repo);
+        if (closing_ || reviewing_ || worker_.joinable()) return;
+        auto* repo = pending_repo();
+        if (repo && repo->scan_at <= GetTickCount64()) scan_now(true, repo);
+        else schedule_watch_scan();
     }
-    void toggle_watch() {
-        auto* repo = active_repo();
-        if (!repo || repo->path == session_repo_) return;
-        if (repo->watch || repo->manual_watch) {
-            const bool saved = repo->manual_watch;
-            repo->manual_watch = false;
-            try {
-                if (saved) save_watches();
-            } catch (...) {
-                repo->manual_watch = saved;
-                throw;
-            }
-            cancel_watch_timer();
-            repo->watch.reset();
-            repo->pending = false;
-            repo->notice.reset();
-        } else {
-            if (worker_.joinable()) return;
-            if (std::ranges::count_if(repos_, [](const Repo& item) { return item.watch || item.manual_watch; }) >=
-                static_cast<ptrdiff_t>(watch_limit)) {
-                MessageBoxW(window_, t(L"You can watch up to eight repositories per session.",
-                                      L"V jedné relaci lze sledovat nejvýše osm repozitářů."),
-                            L"RepoGuard", MB_OK | MB_ICONINFORMATION);
-                return;
-            }
-            try {
-                repo->watch_token = ++next_token_;
-                auto watch = std::make_shared<DirectoryWatch>(repo->path, window_, watch_notice, repo->watch_token);
-                repo->manual_watch = true;
-                save_watches();
-                repo->watch = std::move(watch);
-                repo->notice.reset();
-                repo->noticed_path.clear();
-                repo->observed.reset();
-                observed_comparison_ = false;
-                repo->pending = repo->stale = true;
-            } catch (const Failed&) {
-                repo->manual_watch = false;
-                status_value_ = Status::failed;
-                repo->notice = WatchNotice::stopped;
-            }
+    void begin_watching(std::vector<fs::path> paths, std::optional<fs::path> parent = {}) {
+        if (!store_) return;
+        std::set<fs::path> saved, armed;
+        for (const auto& repo : repos_) {
+            if (repo.manual_watch) saved.insert(repo.path);
+            if (repo.watch) armed.insert(repo.path);
         }
+        start([this, state = *store_, paths = std::move(paths), parent = std::move(parent),
+               saved = std::move(saved), armed = std::move(armed)](std::stop_token stop, Work& work) mutable {
+            bool partial = false;
+            if (parent) {
+                if (open(*parent).type != Entry::directory) {
+                    work.status = Status::invalid_path;
+                    return;
+                }
+                auto found = discover(*parent, stop);
+                partial = !found.complete;
+                paths = std::move(found.repositories);
+                if (paths.empty()) {
+                    work.status = partial ? Status::discovery_partial : Status::missing_repo;
+                    return;
+                }
+            }
+
+            size_t unavailable = 0;
+            for (const auto& path : paths) {
+                checkpoint(stop);
+                const bool already_armed = armed.contains(path);
+                if (already_armed && saved.contains(path)) continue;
+                PreparedWatch prepared{path, 0, {}};
+                if (!already_armed) {
+                    try {
+                        if (!is_repo(path)) throw Failed("watch path");
+                        prepared.token = ++next_token_;
+                        prepared.watch = std::make_shared<DirectoryWatch>(path, window_, watch_notice, prepared.token);
+                    } catch (const Failed&) {
+                        ++unavailable;
+                        continue;
+                    }
+                }
+                saved.insert(path);
+                work.prepared_watches.push_back(std::move(prepared));
+            }
+
+            checkpoint(stop);
+            if (!work.prepared_watches.empty()) {
+                state.save_watched_repositories(std::vector<fs::path>(saved.begin(), saved.end()));
+                work.watches_saved = true;
+            }
+            work.status = unavailable == paths.size() ? Status::watch_unavailable :
+                partial || unavailable ? Status::watch_partial : Status::watch_changed;
+        });
+    }
+    void finish_watches() {
+        std::vector<size_t> selected;
+        for (auto& prepared : work_.prepared_watches) {
+            const auto found = std::ranges::find(repos_, prepared.path, &Repo::path);
+            const auto index = static_cast<size_t>(found - repos_.begin());
+            auto& repo = found == repos_.end() ? repos_.emplace_back(std::move(prepared.path)) : *found;
+            repo.manual_watch = true;
+            if (prepared.watch) {
+                // Initial inspection covers events posted while the worker was preparing the batch.
+                const auto first_notice = prepared.watch->take();
+                if (first_notice && first_notice->type == WatchNotice::stopped) {
+                    repo.notice = WatchNotice::stopped;
+                    status_value_ = Status::watch_partial;
+                } else {
+                    repo.watch_token = prepared.token;
+                    repo.watch = std::move(prepared.watch);
+                    repo.notice.reset();
+                    repo.noticed_path.clear();
+                    repo.observed.reset();
+                    repo.stale = true;
+                    queue_watch(repo);
+                }
+            }
+            if (!repo.watch) status_value_ = Status::watch_partial;
+            selected.push_back(index);
+        }
+        const int next = selected.size() == 1 ? static_cast<int>(selected.front()) : -1;
+        if (active_ != next || batch_status_ != Status::ready) clear_reports();
+        active_ = next;
+        observed_comparison_ = false;
+        repository_list(selected);
+        if (!tray_mode_) SetFocus(selection_list_);
+        render();
+        if (status_value_ == Status::watch_partial && !tray_mode_) {
+            reviewing_ = true;
+            MessageBoxW(window_, status_text().c_str(), L"RepoGuard", MB_OK | MB_ICONINFORMATION);
+            reviewing_ = false;
+        }
+    }
+    void change_watches(bool enable) {
+        const auto selected = selection();
+        if (!store_ || selected.empty() || selection_list_ != (enable ? list_ : watched_list_) ||
+            std::ranges::any_of(selected, [&](size_t index) { return repos_[index].path == session_repo_; })) return;
+        std::vector<fs::path> paths;
+        if (enable) {
+            for (const auto index : selected) paths.push_back(repos_[index].path);
+            begin_watching(std::move(paths));
+            return;
+        }
+        const std::set<size_t> stopped(selected.begin(), selected.end());
+        for (size_t i = 0; i < repos_.size(); ++i)
+            if (repos_[i].manual_watch && !stopped.contains(i)) paths.push_back(repos_[i].path);
+        store_->save_watched_repositories(paths);
+        for (const auto index : selected) {
+            auto& repo = repos_[index];
+            repo.manual_watch = false;
+            repo.watch.reset();
+            repo.pending = false;
+            repo.notice.reset();
+            repo.noticed_path.clear();
+            repo.observed.reset();
+        }
+        if (batch_status_ != Status::ready) clear_reports();
+        observed_comparison_ = false;
+        status_value_ = Status::watch_changed;
+        repository_list(selected);
+        SetFocus(selection_list_);
+        render();
         schedule_watch_scan();
-        refresh_repo(static_cast<size_t>(active_));
-        update();
+    }
+    void remove_selected() {
+        const auto selected = selection();
+        if (!store_ || selected.empty()) return;
+        std::vector<fs::path> paths;
+        for (const auto index : selected) {
+            if (repos_[index].path == session_repo_) return;
+            paths.push_back(repos_[index].path);
+        }
+        store_->remove_repositories(paths);
+        for (auto it = selected.rbegin(); it != selected.rend(); ++it)
+            repos_.erase(repos_.begin() + static_cast<ptrdiff_t>(*it));
+        active_ = -1;
+        clear_reports();
+        status_value_ = Status::repositories_removed;
+        repository_list({});
+        render();
+        schedule_watch_scan();
+    }
+    void clear_reports() {
+        remote_report_.reset();
+        report_.reset();
+        batch_.clear();
+        batch_spool_.reset();
+        batch_open_.reset();
+        batch_detail_.reset();
+        batch_status_ = Status::ready;
+        batch_issue_.clear();
+        observed_comparison_ = false;
+        guard_report_ = false;
+    }
+    void select_repositories(HWND list) {
+        if (selection_list_ != list) SendMessageW(selection_list_, LB_SETSEL, FALSE, -1);
+        selection_list_ = list;
+        const auto selected = selection();
+        const int next = selected.size() == 1 ? static_cast<int>(selected.front()) : -1;
+        if (next != active_ || batch_status_ != Status::ready || (selected.size() > 1 && remote_report_)) {
+            active_ = next;
+            clear_reports();
+            status_value_ = Status::ready;
+            if (auto* repo = active_repo(); repo && repo->watch) queue_watch(*repo);
+            render();
+        } else update();
+        schedule_watch_scan();
     }
     void changed(WPARAM token) {
         if (closing_) return;
@@ -662,6 +1010,10 @@ class Window {
         if (item == repos_.end() || !item->watch) return;
         const auto notice = item->watch->take();
         if (!notice) return;
+        if (batch_status_ == Status::batch_ready && std::ranges::find(batch_, token, &BatchItem::token) != batch_.end()) {
+            batch_status_ = Status::batch_changed;
+            batch_issue_ = item->path;
+        }
         const bool update_list = !item->stale || notice->type == WatchNotice::stopped;
         item->stale = true;
         if (notice->type == WatchNotice::stopped) {
@@ -676,7 +1028,7 @@ class Window {
                     safe_display(std::wstring_view(notice->name.data(), notice->length)) : std::wstring{};
                 if (notice->type == WatchNotice::changed && notice->truncated) item->noticed_path += L"…";
             }
-            item->pending = true;
+            queue_watch(*item);
         }
         if (update_list) refresh_repo(static_cast<size_t>(item - repos_.begin()));
         schedule_watch_scan();
@@ -697,7 +1049,12 @@ class Window {
         const auto scope = automatic && repo->path == session_repo_ ? session_scope_ : std::nullopt;
         start([state = *store_, path = repo->path, approvals = repo->approvals, scope](std::stop_token stop, Work& work) {
             work.scanned_path = path;
-            auto previous = scope ? std::optional<Snapshot>{} : state.baseline(path);
+            std::optional<Snapshot> previous;
+            if (!scope) {
+                work.baseline_exists = false;
+                previous = state.baseline(path);
+                work.baseline_exists = previous.has_value();
+            }
             const auto rules = Rules::load(executable_directory() / L"rules.tsv");
             work.session_scan = scope.has_value();
             work.result = scan(path, rules, approvals, std::move(previous), stop, scope ? &*scope : nullptr);
@@ -889,7 +1246,9 @@ class Window {
         session_scope_.reset();
         session_snapshot_.reset();
         session_seen_.clear();
+        const auto ended = std::ranges::find(repos_, session_repo_, &Repo::path);
         session_repo_.clear();
+        if (ended != repos_.end()) refresh_repo(static_cast<size_t>(ended - repos_.begin()));
         session_gap_ = false;
         if (status_value_ == Status::agent_started || status_value_ == Status::agent_busy)
             status_value_ = Status::ready;
@@ -907,7 +1266,8 @@ class Window {
             session_gap_ = session_gap_ || notice->type == WatchNotice::stopped;
         }
         if (dirty) {
-            repo->pending = repo->stale = true;
+            queue_watch(*repo);
+            repo->stale = true;
             refresh_repo(static_cast<size_t>(repo - repos_.begin()));
             schedule_watch_scan();
             update();
@@ -934,37 +1294,37 @@ class Window {
         return true;
     }
 
-    void add_or_find(bool find) {
-        if (!store_) throw Failed("state");
+    std::optional<fs::path> repository_folder() {
         const auto text = entered();
         const auto path = text.empty() ?
-            browse(find ? t(L"Choose a folder to search", L"Vyberte složku pro hledání") :
-                          t(L"Choose a Git repository folder", L"Vyberte složku repozitáře Gitu")) :
+            browse(t(L"Choose a repository or a folder containing repositories",
+                     L"Vyberte repozitář nebo složku obsahující repozitáře")) :
             local_path(fs::path(text));
         if (!path || !path->has_relative_path()) {
             if (!text.empty()) {
                 status_value_ = Status::invalid_path;
                 update();
             }
-            return;
+            return {};
         }
+        return path;
+    }
+    void add_or_find(bool find) {
+        if (!store_) throw Failed("state");
+        const auto path = repository_folder();
+        if (!path) return;
         start([path = *path, find, state = *store_](std::stop_token stop, Work& work) {
             checkpoint(stop);
             if (open(path).type != Entry::directory) {
                 work.status = Status::invalid_path;
                 return;
             }
-            if (find) work.discovery = discover(path, stop);
-            else {
-                if (!is_repo(path)) {
-                    work.status = Status::missing_repo;
-                    return;
-                }
-                work.discovery.repositories.push_back(path);
-            }
+            if (!find && is_repo(path)) work.discovery.repositories.push_back(path);
+            else work.discovery = discover(path, stop, find);
             checkpoint(stop);
             if (!work.discovery.repositories.empty()) state.save_repositories(work.discovery.repositories);
-            work.status = work.discovery.complete ? Status::discovered : Status::discovery_partial;
+            work.status = !work.discovery.complete ? Status::discovery_partial :
+                work.discovery.repositories.empty() ? Status::missing_repo : Status::discovered;
         });
     }
     void check_github() {
@@ -1054,6 +1414,10 @@ class Window {
             return;
         }
         const auto scanned = std::ranges::find(repos_, work_.scanned_path, &Repo::path);
+        if (scanned != repos_.end() && work_.baseline_exists && scanned->baseline_saved != *work_.baseline_exists) {
+            scanned->baseline_saved = *work_.baseline_exists;
+            refresh_repo(static_cast<size_t>(scanned - repos_.begin()));
+        }
         const bool background = scanned != repos_.end() && (&*scanned != active_repo() || remote_report_);
         status_value_ = background && remote_report_ ?
             (remote_reviewed_ ? Status::remote_saved : Status::remote_ready) : work_.status;
@@ -1077,13 +1441,60 @@ class Window {
             begin_guard();
             return;
         }
+        if (work_.batch_detail_target) {
+            if (work_.status == Status::scanned && work_.result) {
+                batch_open_ = work_.batch_detail_target;
+                batch_detail_ = std::move(work_.result);
+            } else if (work_.status != Status::canceled) {
+                batch_status_ = Status::batch_storage_failed;
+                batch_issue_ = batch_[*work_.batch_detail_target].path;
+            }
+            work_ = {};
+            render();
+            schedule_watch_scan();
+            return;
+        }
+        if (work_.batch_prepare || work_.batch_apply) {
+            batch_ = std::move(work_.batch);
+            batch_spool_ = std::move(work_.spool);
+            batch_issue_ = std::move(work_.batch_issue);
+            batch_status_ = status_value_;
+            batch_saved_ = work_.saved_baselines.size();
+            batch_total_ = work_.requested_baselines;
+            for (const auto& path : work_.saved_baselines) {
+                const auto entry = std::ranges::find(repos_, path, &Repo::path);
+                if (entry == repos_.end()) continue;
+                entry->baseline_saved = true;
+                entry->observed.reset();
+            }
+            if (batch_saved_) repository_list();
+            work_ = {};
+            render();
+            schedule_watch_scan();
+            return;
+        }
+        if (work_.watches_saved) {
+            finish_watches();
+            work_ = {};
+            schedule_watch_scan();
+            return;
+        }
         if (work_.status == Status::discovered || work_.status == Status::discovery_partial) {
             for (const auto& path : work_.discovery.repositories) {
                 if (std::ranges::find(repos_, path, &Repo::path) == repos_.end())
                     repos_.emplace_back(path);
             }
-            if (active_ < 0 && !repos_.empty()) active_ = 0;
-            repository_list();
+            auto selected = selection();
+            if (selected.empty() && work_.discovery.repositories.size() == 1) {
+                const auto added = std::ranges::find(repos_, work_.discovery.repositories.front(), &Repo::path);
+                if (added != repos_.end()) {
+                    active_ = static_cast<int>(added - repos_.begin());
+                    selected.push_back(static_cast<size_t>(active_));
+                    clear_reports();
+                }
+            }
+            repository_list(selected);
+            render();
         }
         if (work_.result && work_.status == Status::scanned && scanned != repos_.end()) {
             auto& repo = *scanned;
@@ -1164,7 +1575,130 @@ class Window {
         }
         schedule_watch_scan();
     }
+    bool open_batch_details() {
+        const auto* row = selected_row();
+        if (closing_ || reviewing_ || worker_.joinable() || !row || !row->summary || !batch_spool_) return false;
+        const auto index = *row->batch;
+        if (!batch_[index].review) return false;
+        start([spool = batch_spool_, entry = *batch_[index].review, index](std::stop_token stop, Work& work) {
+            work.batch_detail_target = index;
+            checkpoint(stop);
+            work.result = spool->load(entry, true);
+            work.status = Status::scanned;
+        });
+        return true;
+    }
+    void prepare_baselines(const std::vector<size_t>& selected) {
+        struct Target {
+            fs::path path;
+            std::set<Approval> approvals;
+            std::shared_ptr<DirectoryWatch> watch;
+            WPARAM token{};
+        };
+        std::vector<Target> targets;
+        for (const auto index : selected) {
+            const auto& repo = repos_[index];
+            targets.push_back({repo.path, repo.approvals, repo.path == session_repo_ ? nullptr : repo.watch, repo.watch_token});
+        }
+        clear_reports();
+        render();
+        start([state = *store_, targets = std::move(targets)](std::stop_token stop, Work& work) {
+            work.batch_prepare = true;
+            const auto rules = Rules::load(executable_directory() / L"rules.tsv");
+            try { work.spool = std::make_shared<ReviewSpool>(state.review_spool()); }
+            catch (const Failed&) {
+                work.status = Status::batch_storage_failed;
+                return;
+            }
+            work.status = Status::batch_ready;
+            work.batch.reserve(targets.size());
+            for (const auto& target : targets) {
+                checkpoint(stop);
+                BatchItem item{target.path, target.watch, target.token, {}, {}};
+                if (item.watch) item.revision = item.watch->revision();
+                std::optional<Scan> checked;
+                if (item.revision) {
+                    try { checked = scan(item.path, rules, target.approvals, state.baseline(item.path), stop); }
+                    catch (const Failed&) {}
+                }
+                if (checked) {
+                    item.files = checked->snapshot.files.size();
+                    item.findings = checked->findings.size();
+                    item.changes = checked->changes.size();
+                    item.indicator = std::ranges::count(checked->findings, Level::indicator, &Finding::level) != 0;
+                    item.suspicious = std::ranges::count(checked->findings, Level::suspicious, &Finding::level) != 0;
+                    try { item.review = work.spool->stage(*checked); }
+                    catch (const Failed&) {
+                        work.status = Status::batch_storage_failed;
+                        work.batch_issue = item.path;
+                        return;
+                    }
+                }
+                if ((!item.review || !item.review->complete) && work.status == Status::batch_ready) {
+                    work.status = Status::batch_incomplete;
+                    work.batch_issue = item.path;
+                }
+                work.batch.push_back(std::move(item));
+            }
+            if (work.status == Status::batch_ready) {
+                for (const auto& item : work.batch) {
+                    if (item.current()) continue;
+                    work.status = Status::batch_changed;
+                    work.batch_issue = item.path;
+                    break;
+                }
+            }
+        });
+    }
+    void confirm_baselines() {
+        const auto text = t(L"Save the reviewed baselines for the selected repositories? Findings may remain.",
+                            L"Uložit přezkoumané výchozí stavy vybraných repozitářů? Nálezy mohou zůstat.") +
+            std::wstring(L"\r\n\r\n") + std::to_wstring(batch_.size()) + t(L" repositories", L" repozitářů");
+        if (!confirm(text, MB_ICONWARNING) || closing_ || batch_status_ != Status::batch_ready) {
+            update();
+            schedule_watch_scan();
+            return;
+        }
+        auto reviewed = std::move(batch_);
+        auto spool = std::move(batch_spool_);
+        clear_reports();
+        render();
+        start([state = *store_, spool = std::move(spool), reviewed = std::move(reviewed)](std::stop_token stop, Work& work) mutable {
+            work.batch_apply = true;
+            work.requested_baselines = reviewed.size();
+            work.status = Status::batch_save_stopped;
+            work.saved_baselines.reserve(reviewed.size());
+            // Validate every revision before starting to write any baseline.
+            for (const auto& item : reviewed) {
+                if (stop.stop_requested()) return;
+                if (!item.current()) {
+                    work.batch_issue = item.path;
+                    return;
+                }
+            }
+            for (auto& item : reviewed) {
+                if (stop.stop_requested()) return;
+                try {
+                    const auto scan = spool->load(*item.review, false);
+                    if (stop.stop_requested()) return;
+                    if (!item.current()) throw Failed("review changed");
+                    state.approve(item.path, scan);
+                } catch (const Failed&) {
+                    work.batch_issue = item.path;
+                    return;
+                }
+                work.saved_baselines.push_back(std::move(item.path));
+            }
+            work.status = Status::batch_saved;
+        });
+    }
     void approve() {
+        const auto selected = selection();
+        if (store_ && selection_list_ == watched_list_ && selected.size() > 1) {
+            if (batch_status_ == Status::batch_ready) confirm_baselines();
+            else prepare_baselines(selected);
+            return;
+        }
         if (remote_report_) {
             auto& report = *remote_report_;
             if (!store_ || !report.scan.complete || report.commit.empty() || remote_reviewed_ ||
@@ -1187,6 +1721,8 @@ class Window {
                 L" souborů bylo opatřeno otiskem. Schválit tuto přezkoumanou kontrolu jako výchozí stav? Nálezy a neověřené položky mohou zůstat."));
         if (confirm(text, MB_ICONWARNING) && !repo->stale) {
             store_->approve(repo->path, *report_);
+            repo->baseline_saved = true;
+            refresh_repo(static_cast<size_t>(active_));
             repo->observed.reset();
             status_value_ = Status::approved;
             report_.reset();
@@ -1199,13 +1735,13 @@ class Window {
         if (id == theme_id) { dark_ = !dark_; palette(); captions(); return; }
         if (id == language_id) { cs_ = !cs_; captions(); repository_list(); render(); return; }
         if (id == findings_id && notification == LBN_SELCHANGE) { show_detail(); return; }
+        if (id == findings_id && notification == LBN_DBLCLK) { open_batch_details(); return; }
         if (id == stop_id && worker_.joinable()) {
             if (auto* repo = active_repo()) repo->pending = false;
             worker_.request_stop();
             update();
             return;
         }
-        if (id == watch_id) { toggle_watch(); return; }
         if (worker_.joinable()) return;
         switch (id) {
         case launch_id: begin_guard(); break;
@@ -1220,23 +1756,19 @@ class Window {
             break;
         case add_id: add_or_find(false); break;
         case find_id: add_or_find(true); break;
+        case watch_id: change_watches(true); break;
+        case watch_folder_id:
+            if (const auto folder = repository_folder()) begin_watching({}, folder);
+            break;
+        case unwatch_id: change_watches(false); break;
+        case remove_id: remove_selected(); break;
         case browse_id: browse(t(L"Choose a local folder", L"Vyberte místní složku")); break;
         case run_id: scan_now(); break;
         case access_id: authorize(); break;
         case approve_id: approve(); break;
         case repo_id:
-            if (notification == LBN_SELCHANGE) {
-                cancel_watch_timer();
-                active_ = static_cast<int>(SendMessageW(list_, LB_GETCURSEL, 0, 0));
-                remote_report_.reset();
-                report_.reset();
-                observed_comparison_ = false;
-                guard_report_ = false;
-                status_value_ = Status::ready;
-                if (auto* repo = active_repo(); repo && repo->watch) repo->pending = true;
-                render();
-                schedule_watch_scan();
-            }
+        case watched_id:
+            if (notification == LBN_SELCHANGE) select_repositories(id == repo_id ? list_ : watched_list_);
             break;
         default: break;
         }
@@ -1262,6 +1794,13 @@ class Window {
         }
     }
 public:
+    bool activate_finding(HWND list) { return list == findings_ && open_batch_details(); }
+    bool select_all_repositories(HWND list) {
+        if (worker_.joinable() || reviewing_ || (list != list_ && list != watched_list_)) return false;
+        SendMessageW(list, LB_SETSEL, TRUE, -1);
+        select_repositories(list);
+        return true;
+    }
     void start_window(int show, bool hidden) {
         if (!hidden || !hide_to_tray()) ShowWindow(window_, show);
         restore_watches();
@@ -1383,6 +1922,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
     MSG message{};
     BOOL result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (message.message == WM_KEYDOWN && message.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            window.select_all_repositories(message.hwnd)) continue;
+        if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
+            window.activate_finding(message.hwnd)) continue;
         if (!IsDialogMessageW(hwnd, &message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);

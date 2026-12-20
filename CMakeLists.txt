@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(RepoGuard VERSION 1.0.0 LANGUAGES CXX RC)
+project(RepoGuard VERSION 1.0.4 LANGUAGES CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR CMAKE_SYSTEM_PROCESSOR MATCHES "ARM|arm")
   message(FATAL_ERROR "RepoGuard requires Windows x64")
 endif()
@@ -8,12 +8,14 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_library(repog_core STATIC src/files.cpp src/scanner.cpp src/state.cpp src/watch.cpp src/launch.cpp src/github.cpp src/github_http.cpp)
 target_compile_features(repog_core PUBLIC cxx_std_20)
 target_compile_definitions(repog_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_definitions(repog_core PRIVATE RG_VERSION=L"${PROJECT_VERSION}")
 target_include_directories(repog_core PUBLIC src)
 target_link_libraries(repog_core PUBLIC bcrypt ntdll shell32 ole32 winhttp advapi32)
 
 configure_file(src/version.rc.in version.rc @ONLY)
 add_executable(RepoGuard WIN32 src/gui.cpp src/folder_dialog.cpp src/desktop.cpp src/prompt.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
+target_compile_definitions(RepoGuard PRIVATE RG_VERSION=L"${PROJECT_VERSION}")
 target_link_libraries(RepoGuard PRIVATE repog_core comctl32 uxtheme dwmapi uuid)
 add_custom_target(repog_rules
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:RepoGuard>"

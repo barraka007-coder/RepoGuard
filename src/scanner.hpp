@@ -56,7 +56,7 @@ struct CodexScope {
     std::vector<fs::path> inputs() const;
 };
 bool is_repo(const fs::path& path);
-Discovery discover(const fs::path& root, std::stop_token stop = {});
+Discovery discover(const fs::path& root, std::stop_token stop = {}, bool nested = true);
 Scan scan(const fs::path& root, const Rules& rules, const std::set<Approval>& approvals = {},
           std::optional<Snapshot> previous = {}, std::stop_token stop = {}, const CodexScope* agent = nullptr);
 using RemoteReader = std::function<std::optional<Content>(const std::wstring&)>;

@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.4 · Large baseline reviews
+
+- Hold batch reviews in a temporary local file and load details one repository at a time.
+- Mark repositories with a saved baseline with a check mark.
+
+## 1.0.3 · Version display
+
+- Show the build version next to the RepoGuard heading.
+- Review and approve local baselines for a multi-selection in Watched repositories, with change checks before saving.
+
+## 1.0.2 · Folder monitoring
+
+- Start monitoring all discovered repositories from a parent folder in one action.
+- Use the catalog capacity for monitoring and process queued scans without repeating the coalescing delay for each repository.
+
+## 1.0.1 · Repository lists
+
+- Discover projects from a parent folder and manage found and watched repositories separately.
+- Select several entries with Ctrl or Shift to watch, stop watching or forget them together.
+- Preserve saved watch choices from 1.0.0 and keep baselines when removing catalog entries.
+
 ## 1.0.0 · First public release
 
 - Inspect GitHub repositories on demand over the REST API. Content findings identify the exact commit and use a separate reviewed baseline.

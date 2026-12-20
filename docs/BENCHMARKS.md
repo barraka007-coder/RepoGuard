@@ -2,6 +2,18 @@
 
 Measured locally on 20 December 2026 using Windows 11 25H2 build 26200, an AMD Ryzen 5 3600 with 12 logical processors, and a local NTFS volume. Both executables were built for x64 with CMake and MSVC 19.44 in Release configuration. The benchmark fixtures were written immediately before scanning, so the results represent warm-cache conditions. No cold-cache or multi-machine measurement was performed.
 
+## 1.0.4 large baseline review
+
+An isolated GUI run with three synthetic repositories and 10,803 findings completed batch review preparation in 0.539 seconds elapsed and 0.516 CPU seconds. Its working set immediately after preparation measured 16,688 KiB. Expanding one repository loaded only that repository's details. This is a single warm-cache run and does not include confirmation or saving the final baselines.
+
+## 1.0.2 parent-folder monitoring
+
+A Win32 smoke run on the same host used a synthetic parent folder with 40 small Git repositories, including a nested repository. Discovery, arming the subscriptions and initial scans took 1.257 seconds elapsed and 0.422 CPU seconds. A three-second idle sample measured 0.000 CPU seconds and a working set of 18,928 KiB. Forty synthetic file writes and their checks took 0.773 seconds elapsed and 0.359 CPU seconds. Restart restored the 40 subscriptions and finished their initial scans in 0.930 seconds. This single run includes the test harness observation time and uses a warm filesystem cache.
+
+## 1.0.1 repository lists
+
+A repeat Win32 smoke run with an isolated catalog and one watched repository measured 0.000 seconds of RepoGuard CPU time over 3.000 idle seconds and a working set of 13,644 KiB. This is a single idle sample on the same host. Watch counts and measurement intervals differ across the samples.
+
 ## M4 Windows tray and GitHub Inspector
 
 Measured on the same host and day with a Release Win32 build. The GUI measurements used an isolated catalog, three NTFS fixtures of 40 small text files each and one unavailable saved path. The table shows CPU time for the RepoGuard process and its working set. Elapsed time includes fixture writes, the coalescing interval and observation by the harness. Each row represents one run.

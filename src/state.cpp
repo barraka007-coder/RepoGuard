@@ -3,11 +3,14 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <charconv>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace rg {
 namespace {
 constexpr size_t state_limit = 16 * 1024 * 1024;
+constexpr size_t catalog_limit = 2048;
 
 fs::path app_directory() {
     PWSTR local = nullptr;
@@ -35,17 +38,20 @@ std::optional<std::string> load(HANDLE dir, std::wstring_view name) {
     if (file.type != Entry::file) throw Failed("state read");
     return read_small(file.handle.value, state_limit);
 }
-void save(const fs::path& dir, std::wstring_view name, std::string_view text) {
-    if (text.size() > state_limit) throw Failed("state size");
+std::wstring temporary_name(std::wstring_view prefix) {
     unsigned char random[16]{};
     if (BCryptGenRandom(nullptr, random, sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         throw Failed("state random");
-    std::wstring filename = L".pending-";
+    std::wstring filename(prefix);
     for (auto byte : random) {
         filename += L"0123456789abcdef"[byte >> 4];
         filename += L"0123456789abcdef"[byte & 15];
     }
-    const auto temp = extended(dir / filename);
+    return filename;
+}
+void save(const fs::path& dir, std::wstring_view name, std::string_view text) {
+    if (text.size() > state_limit) throw Failed("state size");
+    const auto temp = extended(dir / temporary_name(L".pending-"));
     const auto destination = extended(dir / name);
     Handle file(CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -108,6 +114,88 @@ Snapshot parse(const std::string& text) {
 }
 }
 
+ReviewRegion ReviewSpool::append(std::string_view text) {
+    if (text.size() > std::numeric_limits<DWORD>::max() ||
+        text.size() > static_cast<uint64_t>(std::numeric_limits<LONGLONG>::max()) - end_)
+        throw Failed("review record size");
+    const ReviewRegion region{end_, static_cast<DWORD>(text.size())};
+    LARGE_INTEGER offset{};
+    offset.QuadPart = static_cast<LONGLONG>(region.offset);
+    DWORD written = 0;
+    if (!SetFilePointerEx(file_.value, offset, nullptr, FILE_BEGIN) ||
+        !WriteFile(file_.value, text.data(), region.size, &written, nullptr) || written != region.size)
+        throw Failed("review write");
+    end_ += region.size;
+    return region;
+}
+
+std::string ReviewSpool::read(ReviewRegion region) {
+    if (region.offset > end_ || region.size > end_ - region.offset) throw Failed("review record");
+    LARGE_INTEGER offset{};
+    offset.QuadPart = static_cast<LONGLONG>(region.offset);
+    std::string text(region.size, '\0');
+    DWORD count = 0;
+    if (!SetFilePointerEx(file_.value, offset, nullptr, FILE_BEGIN) ||
+        !ReadFile(file_.value, text.data(), region.size, &count, nullptr) || count != region.size)
+        throw Failed("review read");
+    return text;
+}
+
+StagedReview ReviewSpool::stage(const Scan& reviewed) {
+    if (reviewed.guarded || !hex_digest(reviewed.snapshot.scope, 64)) throw Failed("review scope");
+    StagedReview entry;
+    entry.complete = reviewed.complete;
+    entry.snapshot = append(serialize(reviewed.snapshot));
+    if (reviewed.previous) entry.previous = append(serialize(*reviewed.previous));
+
+    std::ostringstream rows;
+    rows << reviewed.findings.size() << '\n';
+    for (const auto& finding : reviewed.findings)
+        rows << static_cast<unsigned>(finding.level) << ' ' << static_cast<unsigned>(finding.reason)
+             << ' ' << std::quoted(utf8(finding.path)) << ' ' << std::quoted(finding.rule) << '\n';
+    rows << reviewed.changes.size() << '\n';
+    for (const auto& change : reviewed.changes)
+        rows << static_cast<unsigned>(change.reason) << ' ' << std::quoted(utf8(change.path))
+             << ' ' << std::quoted(utf8(change.old_path)) << '\n';
+    if (!rows) throw Failed("review rows");
+    entry.rows = append(std::move(rows).str());
+    return entry;
+}
+
+Scan ReviewSpool::load(const StagedReview& entry, bool details) {
+    Scan reviewed;
+    reviewed.complete = entry.complete;
+    reviewed.snapshot = parse(read(entry.snapshot));
+    if (entry.previous) reviewed.previous = parse(read(*entry.previous));
+    if (!details) return reviewed;
+
+    std::istringstream rows(read(entry.rows));
+    size_t count = 0;
+    if (!(rows >> count) || count > 10000) throw Failed("review findings");
+    reviewed.findings.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        unsigned level = 0, reason = 0;
+        std::string path, rule;
+        if (!(rows >> level >> reason >> std::quoted(path) >> std::quoted(rule)) ||
+            level > static_cast<unsigned>(Level::prevention) || reason > static_cast<unsigned>(Reason::branch_default))
+            throw Failed("review finding");
+        reviewed.findings.push_back({static_cast<Level>(level), static_cast<Reason>(reason), wide(path),
+                                     std::move(rule), {}, false});
+    }
+    if (!(rows >> count) || count > reviewed.snapshot.files.size() +
+        (reviewed.previous ? reviewed.previous->files.size() : 0)) throw Failed("review changes");
+    reviewed.changes.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        unsigned reason = 0;
+        std::string path, old;
+        if (!(rows >> reason >> std::quoted(path) >> std::quoted(old)) ||
+            reason < static_cast<unsigned>(Reason::added) || reason > static_cast<unsigned>(Reason::renamed))
+            throw Failed("review change");
+        reviewed.changes.push_back({static_cast<Reason>(reason), wide(path), wide(old)});
+    }
+    return reviewed;
+}
+
 State::State() : State(app_directory()) {}
 State::State(fs::path directory) {
     const auto path = local_path(directory);
@@ -145,39 +233,89 @@ void State::scope(const fs::path& root) const {
             throw Failed("state overlaps scan");
     }
 }
-std::vector<fs::path> State::repositories() const {
+std::vector<CatalogEntry> State::catalog() const {
     const auto dir = state_directory(directory_);
-    if (dir.type != Entry::directory) throw Failed("state path");
     const auto text = load(dir.handle.value, L"repositories.tsv");
     if (!text) return {};
     std::istringstream input(*text);
     std::string line;
-    if (!std::getline(input, line) || line != "RG-REPOSITORIES 1") throw Failed("catalog format");
-    std::vector<fs::path> paths;
+    if (!std::getline(input, line)) throw Failed("catalog format");
+    const bool legacy = line == "RG-REPOSITORIES 1";
+    if (!legacy && line != "RG-REPOSITORIES 2") throw Failed("catalog format");
+    std::vector<CatalogEntry> entries;
     while (std::getline(input, line)) {
-        auto path = local_path(fs::path(wide(line)));
-        if (!path || !path->has_relative_path() || paths.size() >= 2048) throw Failed("catalog entry");
+        bool watched = false;
+        std::string_view value(line);
+        if (!legacy) {
+            if (!value.starts_with("W\t") && !value.starts_with("R\t")) throw Failed("catalog entry");
+            watched = value.front() == 'W';
+            value.remove_prefix(2);
+        }
+        auto path = local_path(fs::path(wide(value)));
+        if (!path || !path->has_relative_path() || entries.size() >= catalog_limit) throw Failed("catalog entry");
         scope(*path);
-        paths.push_back(std::move(*path));
+        entries.push_back({std::move(*path), watched});
     }
+    if (legacy) {
+        if (const auto saved = load(dir.handle.value, L"watch-list.tsv")) {
+            std::istringstream old(*saved);
+            if (!std::getline(old, line) || line != "RG-WATCH 1") throw Failed("watch list");
+            size_t watches = 0;
+            while (std::getline(old, line)) {
+                const auto path = local_path(fs::path(wide(line)));
+                if (!path || !path->has_relative_path() || ++watches > catalog_limit) throw Failed("watch list entry");
+                const auto entry = std::ranges::find(entries, *path, &CatalogEntry::path);
+                if (entry != entries.end()) entry->watched = true;
+            }
+        }
+    }
+    return entries;
+}
+void State::save_catalog(const std::vector<CatalogEntry>& entries) const {
+    if (entries.size() > catalog_limit) throw Failed("catalog limit");
+    const auto dir = state_directory(directory_);
+    std::string text = "RG-REPOSITORIES 2\n";
+    for (const auto& entry : entries) {
+        text += entry.watched ? "W\t" : "R\t";
+        text += utf8(entry.path.native()) + '\n';
+    }
+    save(directory_, L"repositories.tsv", text);
+}
+std::vector<fs::path> State::repositories() const {
+    std::vector<fs::path> paths;
+    for (auto& entry : catalog()) paths.push_back(std::move(entry.path));
     return paths;
 }
 void State::save_repositories(const std::vector<fs::path>& paths) const {
     Lock lock(directory_);
-    auto merged = repositories();
+    auto entries = catalog();
     for (const auto& path : paths) {
-        const auto normalized = local_path(path);
+        auto normalized = local_path(path);
         if (!normalized || !normalized->has_relative_path()) throw Failed("catalog entry");
+        if (std::ranges::find(entries, *normalized, &CatalogEntry::path) != entries.end()) continue;
         scope(*normalized);
-        if (std::ranges::find(merged, *normalized) == merged.end()) merged.push_back(*normalized);
+        entries.push_back({std::move(*normalized), false});
     }
-    if (merged.size() > 2048) throw Failed("catalog limit");
-    std::string text = "RG-REPOSITORIES 1\n";
-    for (const auto& path : merged) text += utf8(path.native()) + '\n';
-    auto guard = state_directory(directory_);
-    if (guard.type != Entry::directory) throw Failed("state path");
-    save(directory_, L"repositories.tsv", text);
+    save_catalog(entries);
 }
+void State::remove_repositories(const std::vector<fs::path>& paths) const {
+    Lock lock(directory_);
+    auto entries = catalog();
+    std::erase_if(entries, [&](const CatalogEntry& entry) {
+        return std::ranges::find(paths, entry.path) != paths.end();
+    });
+    save_catalog(entries);
+}
+ReviewSpool State::review_spool() const {
+    // Match the state files' validated parent boundary. The kernel deletes the scratch file on close.
+    const auto dir = state_directory(directory_);
+    const auto path = extended(directory_ / temporary_name(L".review-"));
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!file) throw Failed("review open");
+    return ReviewSpool(std::move(file));
+}
+
 std::optional<Snapshot> State::baseline(const fs::path& root) const {
     scope(root);
     const auto dir = state_directory(directory_);
@@ -266,32 +404,26 @@ void State::approve_remote(const GitHubReport& report) const {
 }
 
 std::vector<fs::path> State::watched_repositories() const {
-    const auto dir = state_directory(directory_);
-    const auto data = load(dir.handle.value, L"watch-list.tsv");
-    if (!data) return {};
-    std::istringstream input(*data);
-    std::string line;
-    if (!std::getline(input, line) || line != "RG-WATCH 1") throw Failed("watch list");
-    std::vector<fs::path> list;
-    while (std::getline(input, line)) {
-        const auto path = local_path(fs::path(wide(line)));
-        if (!path || !path->has_relative_path() || list.size() >= 8) throw Failed("watch list entry");
-        scope(*path);
-        list.push_back(*path);
-    }
-    return list;
+    std::vector<fs::path> paths;
+    for (auto& entry : catalog()) if (entry.watched) paths.push_back(std::move(entry.path));
+    return paths;
 }
 void State::save_watched_repositories(const std::vector<fs::path>& paths) const {
-    if (paths.size() > 8) throw Failed("watch limit");
+    if (paths.size() > catalog_limit) throw Failed("catalog limit");
     Lock lock(directory_);
-    const auto dir = state_directory(directory_);
-    std::string text = "RG-WATCH 1\n";
+    auto entries = catalog();
+    for (auto& entry : entries) entry.watched = false;
     for (const auto& path : paths) {
-        scope(path);
-        if (!local_path(path) || !path.has_relative_path()) throw Failed("watch path");
-        text += utf8(path.native()) + '\n';
+        auto normalized = local_path(path);
+        if (!normalized || !normalized->has_relative_path()) throw Failed("watch path");
+        const auto entry = std::ranges::find(entries, *normalized, &CatalogEntry::path);
+        if (entry != entries.end()) entry->watched = true;
+        else {
+            scope(*normalized);
+            entries.push_back({std::move(*normalized), true});
+        }
     }
-    save(directory_, L"watch-list.tsv", text);
+    save_catalog(entries);
 }
 
 void State::approve(const fs::path& root, const Scan& reviewed) const {

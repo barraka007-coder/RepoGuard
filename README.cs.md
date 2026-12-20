@@ -1,12 +1,12 @@
 # RepoGuard
 
-RepoGuard 1.0.0 kontroluje integritu a bezpečnost vývojového prostředí s Gitem ve Windows 11 x64. Místní skener, sledování a chráněné spuštění fungují offline. Volitelný GitHub Inspector čte údaje z vybraného repozitáře a větve. [English](README.md)
+RepoGuard kontroluje integritu a bezpečnost vývojového prostředí s Gitem ve Windows 11 x64. Místní skener, sledování a chráněné spuštění fungují offline. Volitelný GitHub Inspector čte údaje z vybraného repozitáře a větve. [English](README.md)
 
 Kampaň AI Hulud ukázala, jak se repozitáře, automatizace sestavení a nástroje agentů mohou stát součástí útoku na dodavatelský řetězec. RepoGuard pomáhá tyto oblasti prověřit před prací a spuštěním agenta. Používá známé indikátory, heuristiky a srovnání s výchozím stavem. Pokrytí detekce je omezené. [Analýza AIR Research Lab](https://www.air.security/blog-posts/ai-hulud) · [Navazující analýza GitGuardian](https://blog.gitguardian.com/ai-hulud-reused-github-accounts/)
 
 ## Instalace a první použití
 
-Stáhněte instalátor nebo přenosný balíček z [vydání RepoGuard 1.0.0](https://github.com/barraka007-coder/RepoGuard/releases/tag/v1.0.0). Spusťte **RepoGuard-v1.0.0-Setup-x64.exe** jako běžný uživatel nebo rozbalte **RepoGuard-v1.0.0-Portable-x64.zip** a spusťte **RepoGuard.exe** vedle souboru **rules.tsv**. Porovnejte SHA-256 balíčku s **SHA256SUMS.txt**. První balíčky jsou nepodepsané. Přenosná i instalovaná aplikace sdílejí místní nastavení a výchozí stavy stejného uživatele.
+Spusťte instalátor x64 jako běžný uživatel nebo rozbalte přenosný balíček a spusťte **RepoGuard.exe** vedle souboru **rules.tsv**. Porovnejte SHA-256 balíčku s **SHA256SUMS.txt**. První balíčky jsou nepodepsané. Přenosná i instalovaná aplikace sdílejí místní nastavení a výchozí stavy stejného uživatele. [Vydané balíčky](https://github.com/barraka007-coder/RepoGuard/releases/latest)
 
 ## Sestavení ze zdrojového kódu
 
@@ -16,9 +16,11 @@ Sestavení vyžaduje Visual Studio C++ Build Tools, Windows SDK a CMake. V prost
     cmake --build build --config Release
     ctest --test-dir build -C Release --output-on-failure
 
-Spusťte build/Release/RepoGuard.exe a ponechte pravidla rules.tsv vedle aplikace. Tlačítkem **Procházet…** vyberte místní složku nebo zadejte cestu ručně. **Přidat repozitář** přidá vybranou složku, pokud je repozitářem Gitu. **Hledat ve složce** najde repozitáře i v podadresářích. Obě tlačítka při prázdném poli otevřou dialog pro výběr složky. Vyberte repozitář a spusťte kontrolu. Projděte nálezy a případně povolte jednotlivé externí cesty. Výchozí stav schvalujte až po přezkoumání výsledků. Výchozí stav zaznamenává pozorované soubory a ani prázdný seznam nálezů nedokládá bezpečnost.
+Spusťte build/Release/RepoGuard.exe a ponechte pravidla rules.tsv vedle aplikace. Tlačítkem **Procházet…** vyberte repozitář nebo jeho nadřazenou složku, případně zadejte cestu ručně. **Přidat repozitáře** přidá repozitář na dané cestě nebo najde repozitáře v nadřazené složce, například `E:\GitHub`. **Hledat ve složce** kontroluje i repozitáře vnořené uvnitř jiných repozitářů. Obě tlačítka při prázdném poli otevřou dialog pro výběr složky. Pro jednotlivou kontrolu vyberte jeden repozitář. Projděte nálezy a případně povolte jednotlivé externí cesty. Výchozí stav schvalujte až po přezkoumání výsledků. Výchozí stav zaznamenává pozorované soubory a ani prázdný seznam nálezů nedokládá bezpečnost.
 
-Tlačítkem **Sledovat** zapnete sledování vybraného repozitáře. U právě zobrazeného repozitáře se oznámení o změně objeví ihned a po krátkém sloučení událostí se obnoví výsledky kontroly. Sledovat lze až osm repozitářů. Po novém spuštění RepoGuard obnoví sledování dostupných složek. Bez schváleného výchozího stavu může sledování srovnávat změny s první úplnou kontrolou z aktuální relace.
+V seznamu **Nalezené repozitáře** vyberte jednu nebo více položek pomocí Ctrl či Shift a klikněte na **Sledovat**. **Ukončit sledování** vrátí vybrané položky ze sledovaných mezi nalezené. Tlačítko **Odebrat** vyřadí vybrané položky z evidence RepoGuardu a zachová jejich složky i výchozí stavy. U právě zobrazeného repozitáře se oznámení o změně objeví ihned a po krátkém sloučení událostí se obnoví výsledky kontroly. Tlačítko **Sledovat složku** jedním krokem najde a zapne sledování všech dostupných repozitářů uvnitř zadané složky. Když do ní přidáte další repozitáře, spusťte tuto akci znovu. Po novém spuštění RepoGuard obnoví sledování dostupných složek. Bez schváleného výchozího stavu může sledování srovnávat změny s první úplnou kontrolou z aktuální relace.
+
+Pro hromadné schválení označte více položek v seznamu **Sledované repozitáře** nebo v něm stiskněte Ctrl+A. Tlačítko **Schválit výchozí stavy** připraví přehled po repozitářích. Podrobnosti otevřete dvojklikem na řádek nebo klávesou Enter. Zvolte **Potvrdit výchozí stavy** pro celou skupinu. Při změně repozitáře nebo neúplné kontrole je potřeba nová kontrola. Fajfka u repozitáře označuje uložený výchozí stav.
 
 Sledování pokrývá místní složku repozitáře a její podadresáře. Po přesunu repozitáře přidejte novou cestu a zapněte sledování znovu. Externí soubory včetně povolených metadat worktree se kontrolují při změně uvnitř repozitáře nebo při ruční kontrole.
 

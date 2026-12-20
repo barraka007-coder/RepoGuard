@@ -1,11 +1,12 @@
-# RepoGuard 1.0.0
+# RepoGuard 1.0.4
 
-RepoGuard hledá změny integrity a bezpečnostní indikátory ve vývojovém prostředí a repozitářích Gitu. Má nativní české a anglické rozhraní pro Windows 11 x64 a licenci MIT. [Přehled a instalace](../README.cs.md)
+RepoGuard 1.0.4 je aktualizace pro Windows 11 x64 s licencí MIT. Zahrnuje změny správy repozitářů z verzí 1.0.1 až 1.0.3. [Úplný přehled změn](../CHANGELOG.md)
 
-**GitHub Inspector** kontroluje vybraný repozitář a větev na vyžádání. Výsledky uvádějí datum a přesný commit a lze je srovnat se samostatně schváleným vzdáleným výchozím stavem. Veřejné repozitáře lze kontrolovat anonymně. Pro soukromé repozitáře použijte krátkodobý token omezený na čtení vybraných projektů.
+- **Sledovat složku** najde repozitáře v nadřazené složce a zapne jejich sledování. Až do složky přidáte další repozitáře, akci zopakujte. Původní limit osmi sledovaných repozitářů byl odstraněn.
+- Repozitáře mají oddělené seznamy **Nalezené repozitáře** a **Sledované repozitáře**. Pomocí Ctrl nebo Shift lze pracovat s více položkami. **Odebrat** vyřadí vybrané položky z evidence a zachová jejich složky Gitu i výchozí stavy.
+- Ve sledovaném seznamu vyberte více repozitářů nebo stiskněte Ctrl+A. **Schválit výchozí stavy** připraví přehled po repozitářích. Podrobnosti otevřete dvojklikem nebo klávesou Enter. Celou skupinu uložíte volbou **Potvrdit výchozí stavy**. Velké přehledy se ukládají do dočasného místního souboru a podrobnosti se načítají po jednom repozitáři.
+- Fajfka u repozitáře označuje uložený výchozí stav. Číslo verze se zobrazuje vedle nadpisu RepoGuard.
 
-**Místní funkce** pracují offline. RepoGuard může sledovat repozitáře po minimalizaci do oznamovací oblasti a volitelně se spustit po přihlášení aktuálního uživatele. Chráněné spuštění podporuje ověřené samostatné CLI Codexu pro Windows.
+Aktualizace zachovává evidované repozitáře, sledování a výchozí stavy. Instalátor a přenosná aplikace jsou nepodepsané. Vydání na GitHubu obsahuje kontrolní součty SHA-256 pro oba balíčky. [Návod k instalaci](../README.cs.md) · [Model hrozeb](THREAT_MODEL.md)
 
-Instalátor x64 běží s právy běžného uživatele, nabízí češtinu i angličtinu a při aktualizaci zachovává uživatelská data. Pro chod bez instalace rozbalte přenosný ZIP včetně souboru pravidel. Ověřte součty SHA-256. Instalátor a aplikace jsou nepodepsané a Windows u nich nemůže ověřit identitu vydavatele. [Model hrozeb a omezení](THREAT_MODEL.md)
-
-Před zveřejněním viz [pokrytí testů](TESTING.md), [měření](BENCHMARKS.md) a [bezpečnostní audit](RELEASE_SECURITY.md).
+Hromadné schválení bylo ověřeno se skupinou s 10 803 nálezy včetně zobrazení fajfek po restartu. Všechny čtyři regresní scénáře prošly s testovacími daty v systémové dočasné složce. [Výsledky testů](TESTING.md) · [Měření výkonu](BENCHMARKS.md)

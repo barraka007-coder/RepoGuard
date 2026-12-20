@@ -34,6 +34,22 @@ Tests cover clean automatic authorization, critical rejection, exact single-laun
 
 The 0.2.1 GUI check used a test-build catalog under the build directory. It opened the native folder picker from **Browse…**, **Add repository** and **Find in folder**, canceled without adding entries, added a repository with a Unicode name and found a nested Git repository through the picker. Both CTest suites also passed.
 
+## Large baseline reviews in 1.0.4
+
+The isolated Win32 test prepared a batch with 10,803 findings, loaded one repository's details, confirmed all three baselines in one action and verified deletion of the temporary review file. It checked the saved-baseline check mark immediately after approval, alongside a new change and after restart. The 1.0.3 stale-review and partial-save scenarios were repeated. The core suite checks that staging preserves fingerprints and findings and does not write a baseline before approval. All four regression cases passed with fixtures in the system temporary directory. The watch and guard cases also reproduced fixture I/O failures on the E: build volume with the previous release, so the final suite used the temporary directory. [Measured results](BENCHMARKS.md#104-large-baseline-review)
+
+## Version display and batch baseline review in 1.0.3
+
+The isolated Win32 check verifies that the version uses the smaller UI font beside the title and fits at the minimum window width. It also checks that batch inspection writes no baseline before confirmation, detects a repository change during review, and saves one baseline per repository after confirmation. A competing edit to the last baseline verifies that the existing stale-baseline check preserves that file and the interface reports the number of baselines already saved. The existing two-list regression and all four CTest suites passed.
+
+## Parent-folder monitoring in 1.0.2
+
+The core suite persists, reopens and edits a set of 32 watch choices. The isolated Win32 check starts monitoring 40 repositories with one parent-folder action, processes a burst of writes, shows the change in a nested repository and restores all watches after restart. Running the parent-folder action again after adding a repository detects it without duplicating existing subscriptions. The 1.0.1 two-list regression passed on the same build. [Measured results](BENCHMARKS.md#102-parent-folder-monitoring)
+
+## Repository management in 1.0.1
+
+The core suite verifies discovery from a parent folder, explicit nested discovery, loading the 1.0.0 catalog and watches, batch updates, and retaining baselines and Git folders after removal. A Win32 smoke check with an isolated catalog verifies the two list boxes, extended selection, moving multiple entries in both directions, removing watched and found entries, restart persistence, rediscovery and selecting one repository for a scan. The first catalog edit upgrades the catalog format. Use 1.0.1 to read that updated catalog.
+
 ## M4 release checks
 
 The Release x64 run passed all four CTest suites (core, watch, guard and github). The GitHub suite uses synthetic API fixtures for branch and SHA selection, branch rules pagination, commit isolation, baseline separation and approval, anonymous and private response shapes, invalid credentials and insufficient permissions, inconsistent blobs, oversized or malformed responses, truncated tree fallback, redirect refusal, rate limits, offline behavior and cancellation. It also checks local tracking branch discovery and detached HEAD fallback, watch persistence, and checked-handle removal of a single synthetic state file.

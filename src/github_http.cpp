@@ -46,7 +46,7 @@ uint64_t number(std::wstring_view value) {
 }
 
 class Transport {
-    Internet session_{WinHttpOpen(L"RepoGuard/1.0.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    Internet session_{WinHttpOpen(L"RepoGuard/" RG_VERSION, WINHTTP_ACCESS_TYPE_NO_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     Internet connection_{WinHttpConnect(session_.handle, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0)};
     GitHubToken token_;
