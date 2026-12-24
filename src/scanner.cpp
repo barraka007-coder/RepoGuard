@@ -1,11 +1,12 @@
 #include "scanner.hpp"
+#include "limits.hpp"
 #include <algorithm>
 #include <cctype>
 #include <span>
 
 namespace rg {
 namespace {
-constexpr size_t entry_limit = 150000, file_limit = 12000, depth_limit = 80;
+constexpr auto entry_limit = limits::entries, file_limit = limits::files, depth_limit = limits::directory_depth;
 constexpr std::string_view hooks_names[] = {
     "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
     "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout",
@@ -45,6 +46,7 @@ class Json {
     size_t i_ = 0;
     std::vector<Field> fields_;
     bool comments_;
+    std::stop_token stop_;
     bool starts(std::string_view token) const { return data_.substr(i_).starts_with(token); }
     void space() {
         for (;;) {
@@ -80,6 +82,7 @@ class Json {
         if (!take('"')) throw Failed("JSON");
         std::string output;
         while (i_ < data_.size()) {
+            if (i_ % 4096 == 0) checkpoint(stop_);
             const char ch = data_[i_++];
             if (ch == '"') return output;
             if (static_cast<unsigned char>(ch) < 32) throw Failed("JSON");
@@ -117,7 +120,8 @@ class Json {
         }
     }
     void value(unsigned depth, std::string_view field) {
-        if (depth > 48 || fields_.size() > 8000) throw Failed("JSON bound");
+        checkpoint(stop_);
+        if (depth > 48 || fields_.size() > limits::configuration_fields) throw Failed("JSON bound");
         if (take('{')) {
             if (take('}')) return;
             do {
@@ -146,7 +150,8 @@ class Json {
         }
     }
 public:
-    Json(std::string_view data, bool comments) : data_(data), comments_(comments) {}
+    Json(std::string_view data, bool comments, std::stop_token stop)
+        : data_(data), comments_(comments), stop_(stop) {}
     std::vector<Field> parse() {
         value(0, {});
         space();
@@ -184,11 +189,14 @@ class Inspector {
     std::set<std::pair<fs::path, Reason>> reported_;
     std::set<Approval> requested_;
     std::set<fs::path> analyzed_, automatic_, configs_, hooks_, agent_directories_;
+    struct Alias { fs::path path, target; Stamp stamp; };
+    std::vector<Alias> aliases_;
+    std::set<std::string> traversed_directories_;
     bool limit_reported_ = false;
 
     void note(const fs::path& path, Reason reason, Level level, std::string rule = {},
               std::optional<Approval> requested = {}) {
-        if (result_.findings.size() >= 10000) { result_.complete = false; return; }
+        if (result_.findings.size() >= limits::findings) { result_.complete = false; return; }
         if (!requested && !reported_.insert({path, reason}).second) return;
         Finding finding{level, reason, display_key(root_, path), std::move(rule), {}, false};
         if (requested) {
@@ -396,7 +404,7 @@ class Inspector {
         collect(*candidate, std::move(file), key(candidate->extension()) != ".exe", depth + 1);
     }
     void plugin_source(const fs::path& source, std::string_view value) {
-        if (agent_directories_.size() >= 24) { gap(source, Reason::incomplete); return; }
+        if (agent_directories_.size() >= limits::agent_scopes) { gap(source, Reason::incomplete); return; }
         const auto target = resolve(source.parent_path(), value, source);
         if (!target || *target == source.parent_path()) { gap(source, Reason::invalid_reference); return; }
         if (!permit(*target, true) || !agent_directories_.insert(*target).second) return;
@@ -477,7 +485,7 @@ class Inspector {
                     name == "developer_instructions_file") {
                     if (value.starts_with('"')) {
                         try {
-                            const auto fields = Json("{\"value\":" + std::string(value) + "}", false).parse();
+                            const auto fields = Json("{\"value\":" + std::string(value) + "}", false, stop_).parse();
                             agent_ref(path, fields.at(0).value, name == "command" || name == "commandwindows", depth);
                         } catch (const std::exception&) { gap(path, Reason::malformed); }
                     } else if (value.starts_with('\'')) {
@@ -485,7 +493,7 @@ class Inspector {
                     } else gap(path, Reason::invalid_reference);
                 } else if (name == "args") {
                     try {
-                        const auto args = Json("{\"args\":" + std::string(value) + "}", false).parse();
+                        const auto args = Json("{\"args\":" + std::string(value) + "}", false, stop_).parse();
                         for (const auto& arg : args) {
                             if (arg.value.find_first_of("/\\") != arg.value.npos && !arg.value.starts_with('-'))
                                 agent_ref(path, arg.value, false, depth);
@@ -512,7 +520,12 @@ class Inspector {
         const auto extension = key(path.extension());
         const bool codex = codex_file(path, relative);
         if (!content.text_available) {
-            if (!(agent_scope_ && extension == ".exe")) note(path, Reason::incomplete, Level::unknown);
+            if (!(agent_scope_ && extension == ".exe")) {
+                result_.complete = false;
+                note(path, content.encoding_failed ? Reason::text_encoding : Reason::incomplete,
+                     Level::unknown, content.bytes > limits::text_bytes ?
+                     "LIMIT-TEXT: " + std::to_string(limits::text_bytes) + " B" : std::string{});
+            }
             return;
         }
         if (codex && extension == ".toml") codex_toml(path, content.text, depth);
@@ -540,13 +553,14 @@ class Inspector {
         }
         if (extension == ".json" || extension == ".jsonc") {
             try {
-                const auto fields = Json(content.text, extension == ".jsonc" || relative.starts_with(".vscode/")).parse();
+                const auto fields = Json(content.text, extension == ".jsonc" || relative.starts_with(".vscode/"), stop_).parse();
                 const bool startup = std::ranges::any_of(fields, [&](const auto& field) {
                     return (field.key == "runon" && lower(field.value) == "folderopen") ||
                         (agent && (field.key == "hooks" || field.key == "mcpservers"));
                 });
                 if (startup) note(path, Reason::automatic, Level::suspicious, "AUTO-002");
                 for (const auto& field : fields) {
+                    checkpoint(stop_);
                     if (codex && filename == "marketplace.json" && field.key == "path") {
                         note(path, Reason::agent_configuration, Level::suspicious, "M3-001");
                         plugin_source(path, field.value);
@@ -605,11 +619,12 @@ class Inspector {
     void collect(const fs::path& path, Opened opened, bool automatic = false, unsigned depth = 0) {
         if (!budget(path)) return;
         if (opened.type != Entry::file) { gap(path, Reason::unreadable); return; }
-        if (analyzed_.size() >= file_limit && !analyzed_.contains(path)) { gap(path, Reason::incomplete); return; }
+        if (analyzed_.size() + aliases_.size() >= file_limit && !analyzed_.contains(path)) { result_.complete = false;
+            note(path, Reason::incomplete, Level::unknown, "LIMIT-FILES: " + std::to_string(file_limit)); return; }
         try {
             if (!analyzed_.insert(path).second) {
                 if (automatic && automatic_.insert(path).second) {
-                    const auto content = inspect(opened.handle.value, false, stop_);
+                    const auto content = inspect(opened.handle.value, false, stop_, key(path.extension()) == ".py");
                     if (content.text_available) command(path, content.text, depth);
                 }
                 return;
@@ -617,12 +632,13 @@ class Inspector {
             if (automatic) automatic_.insert(path);
             const auto relative = key(fs::path(display_key(root_, path)));
             const bool blob = std::ranges::any_of(rules_.blobs, [&](const auto& rule) { return relative == rule.path; });
-            const auto content = inspect(opened.handle.value, blob, stop_);
+            const auto content = inspect(opened.handle.value, blob, stop_, key(path.extension()) == ".py");
             analyze(path, relative, content, automatic, depth);
         } catch (const Failed&) { gap(path, Reason::unreadable); }
     }
     void tree(const fs::path& dir, HANDLE handle, bool scoped, unsigned depth) {
         if (depth > depth_limit) { gap(dir, Reason::incomplete); return; }
+        if (!scoped && within(root_, dir)) traversed_directories_.insert(key(dir));
         const bool ok = entries(handle, stop_, [&](std::wstring_view name, DWORD attrs) {
             if (!budget(dir)) return false;
             const fs::path path = dir / name;
@@ -630,7 +646,10 @@ class Inspector {
                 const auto filename = key(path.filename());
                 if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
                     if (filename == ".git" || (!scoped && ignored.contains(filename))) return true;
-                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) { gap(path, Reason::unreadable); return true; }
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+                        if (!sibling_alias(path, handle, name, scoped)) gap(path, Reason::unreadable);
+                        return true;
+                    }
                     auto opened = child(handle, name);
                     if (opened.type != Entry::directory) { gap(path, Reason::unreadable); return true; }
                     const auto marker = child(opened.handle.value, L".git");
@@ -649,6 +668,32 @@ class Inspector {
         if (!ok) gap(dir, Reason::incomplete);
     }
 
+    bool sibling_alias(const fs::path& path, HANDLE parent, std::wstring_view name, bool scoped) {
+        const auto eligible = [&](const fs::path& part) {
+            const auto filename = key(part.filename());
+            return !ignored.contains(filename) && !rules_.directories.contains(filename) &&
+                !rules_.names.contains(filename) && filename != ".agents";
+        };
+        // Context-sensitive trees and external scopes retain the strict no-link boundary.
+        if (scoped || !within(root_, path) || !eligible(path)) return false;
+        const auto alias = directory_alias(parent, name, path.parent_path());
+        if (!alias || key(alias->target.parent_path()) != key(path.parent_path()) ||
+            key(alias->target) == key(path) || !eligible(alias->target)) return false;
+        auto target = child(parent, alias->target.filename().native());
+        if (target.type != Entry::directory || child(target.handle.value, L".git").type != Entry::missing) return false;
+        if (analyzed_.size() + aliases_.size() >= file_limit) { gap(path, Reason::incomplete); return true; }
+        aliases_.push_back({path, alias->target, {alias->digest, {}, alias->bytes}});
+        return true;
+    }
+    void finish_aliases() {
+        for (auto& alias : aliases_) {
+            checkpoint(stop_);
+            if (!traversed_directories_.contains(key(alias.target))) { gap(alias.path, Reason::unreadable); continue; }
+            result_.snapshot.files.emplace(display_key(root_, alias.path), std::move(alias.stamp));
+            note(alias.path, Reason::directory_alias, Level::change);
+        }
+    }
+
     void git_config(const fs::path& path, bool required, unsigned depth, bool authorized_child = false) {
         if (depth > 12) { gap(path, Reason::incomplete); return; }
         if ((!authorized_child && !permit(path, false)) || !configs_.insert(path).second) return;
@@ -656,7 +701,7 @@ class Inspector {
         if (file.type == Entry::missing && !required) return;
         if (file.type != Entry::file) { gap(path, Reason::unreadable); return; }
         collect(path, open(path));
-        try { config_text(path, read_small(file.handle.value, 256 * 1024), depth); }
+        try { config_text(path, read_small(file.handle.value, limits::text_bytes), depth); }
         catch (const Failed&) { note(path, Reason::malformed, Level::unknown); }
     }
 
@@ -795,6 +840,7 @@ public:
         auto root = open(root_);
         if (root.type != Entry::directory) gap(root_, Reason::unreadable);
         else { git(root.handle.value); tree(root_, root.handle.value, false, 0); }
+        finish_aliases();
         checkpoint(stop_);
         if (previous) {
             const bool same = previous->scope == result_.snapshot.scope;
@@ -834,9 +880,9 @@ void search(const fs::path& root, HANDLE dir, unsigned depth, size_t& visited,
         result.repositories.push_back(root);
         if (!nested) return;
     }
-    if (depth >= depth_limit || result.repositories.size() >= 2048) { result.complete = false; return; }
+    if (depth >= depth_limit || result.repositories.size() >= limits::repositories) { result.complete = false; return; }
     if (!entries(dir, stop, [&](std::wstring_view name, DWORD attrs) {
-        if (++visited > entry_limit || result.repositories.size() >= 2048) return false;
+        if (++visited > entry_limit || result.repositories.size() >= limits::repositories) return false;
         if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
         const auto path = root / name;
         try { if (ignored.contains(key(path.filename()))) return true; }
@@ -865,7 +911,7 @@ bool hex_digest(std::string_view text, size_t length) {
 Rules Rules::load(const fs::path& path) {
     auto file = open(path);
     if (file.type != Entry::file) throw Failed("rules");
-    const auto text = read_small(file.handle.value, 131072);
+    const auto text = read_small(file.handle.value, limits::text_bytes);
     Rules result;
     result.fingerprint = sha256(text);
     const auto lines = split(text, '\n');

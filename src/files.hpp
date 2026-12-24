@@ -37,6 +37,9 @@ std::wstring extended(const fs::path& path);
 Opened open(const fs::path& path);
 Handle open_watch_directory(const fs::path& path);
 Opened child(HANDLE parent, std::wstring_view name);
+struct DirectoryAlias { fs::path target; std::string digest; unsigned long long bytes; };
+// Read the symlink object itself; never open its target through the link.
+std::optional<DirectoryAlias> directory_alias(HANDLE parent, std::wstring_view name, const fs::path& directory);
 void remove_state_file(HANDLE parent, std::wstring_view name);
 bool entries(HANDLE directory, std::stop_token stop,
              const std::function<bool(std::wstring_view, DWORD)>& visit);
@@ -53,8 +56,9 @@ struct Content {
     std::string digest, blob, text;
     unsigned long long bytes = 0;
     bool text_available = false;
+    bool encoding_failed = false;
 };
-Content inspect(HANDLE source, bool git_blob, std::stop_token stop);
-Content inspect_blob(std::string bytes);
+Content inspect(HANDLE source, bool git_blob, std::stop_token stop, bool python = false);
+Content inspect_blob(std::string bytes, bool python = false);
 fs::path executable_directory();
 }

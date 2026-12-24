@@ -10,6 +10,9 @@
 
 using namespace rg;
 void github_checks(const Rules&, const fs::path&, bool benchmark);
+void capacity_checks(const Rules&);
+void compatibility_checks(const Rules&);
+void diagnose(const Rules&, const fs::path&);
 namespace {
 void require(bool ok, const char* message) {
     if (!ok) throw Failed(message);
@@ -17,7 +20,7 @@ void require(bool ok, const char* message) {
 struct Fixture {
     fs::path parent;
     fs::path path;
-    explicit Fixture(fs::path location = fs::current_path()) : parent(std::move(location)) {
+    explicit Fixture(fs::path location = fs::temp_directory_path()) : parent(std::move(location)) {
         GUID id{};
         wchar_t suffix[40]{};
         if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, 40)) throw Failed("fixture ID");
@@ -417,6 +420,23 @@ void guard_checks(const Rules& rules, const fs::path& stub) {
         require(read_watch(window.handle, 9, *monitor, 2000).has_value() && !fence.current(),
                 "preflight invalidation during scan");
     }
+    {
+        const auto aliases = repo / L"alias-data";
+        fs::create_directories(aliases / L"target0");
+        fs::create_directories(aliases / L"target1");
+        const auto name = aliases / L"current";
+        require(CreateSymbolicLinkW(name.c_str(), (aliases / L"target0").c_str(),
+            SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE), "guard alias fixture");
+        while (read_watch(window.handle, 9, *monitor, 40)) {}
+        auto prepared = inspect_guard();
+        require(launch_policy(prepared.report).decision == LaunchDecision::allow, "covered sibling alias permits preflight");
+        require(RemoveDirectoryW(name.c_str()) && CreateSymbolicLinkW(name.c_str(), (aliases / L"target1").c_str(),
+            SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE), "retarget guard alias");
+        require(read_watch(window.handle, 9, *monitor, 2000).has_value(), "alias retarget watch event");
+        reject([&] { launch_guarded(prepared, {}); }, "alias retarget invalidates preflight");
+        require(!fs::exists(marker), "alias change did not spawn agent");
+        require(RemoveDirectoryW(name.c_str()), "remove guard alias");
+    }
     std::stop_source stop;
     stop.request_stop();
     bool canceled = false;
@@ -501,7 +521,8 @@ void benchmark(const Rules& rules) {
     const auto result = scan(repo, rules);
     const auto cpu_seconds = static_cast<double>(process_cpu() - start_cpu) / 10000000;
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    require(result.complete && result.snapshot.files.size() == 402, "benchmark scan coverage");
+    require(!result.complete && result.snapshot.files.size() == 402 && has_reason(result, Reason::incomplete),
+            "large content is hashed while text coverage remains incomplete");
     const auto& large = result.snapshot.files.at(L"bootstrap.js");
     require(large.bytes == 64ull * 1024 * 1024 && large.shape.empty(), "streamed large file");
     PROCESS_MEMORY_COUNTERS memory{};
@@ -517,7 +538,10 @@ int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 2;
     try {
         const auto rules = Rules::load(argv[1]);
-        if (argc > 2 && std::wstring_view(argv[2]) == L"--benchmark") benchmark(rules);
+        if (argc > 3 && std::wstring_view(argv[2]) == L"--diagnose") diagnose(rules, argv[3]);
+        else if (argc > 2 && std::wstring_view(argv[2]) == L"--compatibility") compatibility_checks(rules);
+        else if (argc > 2 && std::wstring_view(argv[2]) == L"--capacity") capacity_checks(rules);
+        else if (argc > 2 && std::wstring_view(argv[2]) == L"--benchmark") benchmark(rules);
         else if (argc > 2 && (std::wstring_view(argv[2]) == L"--github" ||
                              std::wstring_view(argv[2]) == L"--github-benchmark")) {
             const Fixture fixture;

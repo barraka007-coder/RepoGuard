@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "limits.hpp"
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <algorithm>
@@ -9,8 +10,8 @@
 
 namespace rg {
 namespace {
-constexpr size_t state_limit = 16 * 1024 * 1024;
-constexpr size_t catalog_limit = 2048;
+constexpr auto state_limit = limits::state_bytes;
+constexpr auto catalog_limit = limits::repositories;
 
 fs::path app_directory() {
     PWSTR local = nullptr;
@@ -32,11 +33,11 @@ Opened state_directory(const fs::path& path) {
     if (dir.type != Entry::directory) throw Failed("state directory");
     return open(path);
 }
-std::optional<std::string> load(HANDLE dir, std::wstring_view name) {
+std::optional<std::string> load(HANDLE dir, std::wstring_view name, size_t limit = 16 * 1024 * 1024) {
     auto file = child(dir, name);
     if (file.type == Entry::missing) return {};
     if (file.type != Entry::file) throw Failed("state read");
-    return read_small(file.handle.value, state_limit);
+    return read_small(file.handle.value, limit);
 }
 std::wstring temporary_name(std::wstring_view prefix) {
     unsigned char random[16]{};
@@ -80,6 +81,7 @@ public:
 };
 std::wstring baseline_name(const fs::path& path) { return wide(sha256(utf8(path.native()))) + L".baseline"; }
 std::string serialize(const Snapshot& snapshot) {
+    if (snapshot.files.size() > limits::files) throw Failed("state entry count");
     std::string text = "RG-BASELINE 1\n" + snapshot.scope + '\n';
     for (const auto& [path, stamp] : snapshot.files) {
         text += stamp.hash + '\t' + std::to_string(stamp.bytes) + '\t' + stamp.shape + '\t' + utf8(path) + '\n';
@@ -98,7 +100,7 @@ Snapshot parse(const std::string& text) {
         const auto second = line.find('\t', first == line.npos ? first : first + 1);
         const auto third = line.find('\t', second == line.npos ? second : second + 1);
         if (first != 64 || second == line.npos || third == line.npos || third + 1 >= line.size() ||
-            snapshot.files.size() >= 12000 || !hex_digest(std::string_view(line).substr(0, first), 64))
+            snapshot.files.size() >= limits::files || !hex_digest(std::string_view(line).substr(0, first), 64))
             throw Failed("state entry");
         unsigned long long bytes{};
         const auto parsed = std::from_chars(line.data() + first + 1, line.data() + second, bytes);
@@ -171,13 +173,13 @@ Scan ReviewSpool::load(const StagedReview& entry, bool details) {
 
     std::istringstream rows(read(entry.rows));
     size_t count = 0;
-    if (!(rows >> count) || count > 10000) throw Failed("review findings");
+    if (!(rows >> count) || count > limits::findings) throw Failed("review findings");
     reviewed.findings.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         unsigned level = 0, reason = 0;
         std::string path, rule;
         if (!(rows >> level >> reason >> std::quoted(path) >> std::quoted(rule)) ||
-            level > static_cast<unsigned>(Level::prevention) || reason > static_cast<unsigned>(Reason::branch_default))
+            level > static_cast<unsigned>(Level::prevention) || reason > static_cast<unsigned>(Reason::text_encoding))
             throw Failed("review finding");
         reviewed.findings.push_back({static_cast<Level>(level), static_cast<Reason>(reason), wide(path),
                                      std::move(rule), {}, false});
@@ -235,7 +237,7 @@ void State::scope(const fs::path& root) const {
 }
 std::vector<CatalogEntry> State::catalog() const {
     const auto dir = state_directory(directory_);
-    const auto text = load(dir.handle.value, L"repositories.tsv");
+    const auto text = load(dir.handle.value, L"repositories.tsv", state_limit);
     if (!text) return {};
     std::istringstream input(*text);
     std::string line;
@@ -257,7 +259,7 @@ std::vector<CatalogEntry> State::catalog() const {
         entries.push_back({std::move(*path), watched});
     }
     if (legacy) {
-        if (const auto saved = load(dir.handle.value, L"watch-list.tsv")) {
+        if (const auto saved = load(dir.handle.value, L"watch-list.tsv", state_limit)) {
             std::istringstream old(*saved);
             if (!std::getline(old, line) || line != "RG-WATCH 1") throw Failed("watch list");
             size_t watches = 0;
@@ -320,7 +322,7 @@ std::optional<Snapshot> State::baseline(const fs::path& root) const {
     scope(root);
     const auto dir = state_directory(directory_);
     if (dir.type != Entry::directory) throw Failed("state path");
-    const auto text = load(dir.handle.value, baseline_name(root));
+    const auto text = load(dir.handle.value, baseline_name(root), state_limit);
     return text ? std::optional(parse(*text)) : std::nullopt;
 }
 std::optional<AgentChoice> State::agent() const {
@@ -384,7 +386,7 @@ std::string serialize_remote(std::string_view commit, const Snapshot& snapshot) 
 }
 std::optional<RemoteSnapshot> State::remote_baseline(const GitHubTarget& target) const {
     const auto dir = state_directory(directory_);
-    const auto text = load(dir.handle.value, remote_name(target));
+    const auto text = load(dir.handle.value, remote_name(target), state_limit);
     if (!text) return {};
     if (text->size() < 42 || (*text)[40] != '\n' || !hex_digest(std::string_view(*text).substr(0, 40), 40))
         throw Failed("remote baseline format");
@@ -396,7 +398,7 @@ void State::approve_remote(const GitHubReport& report) const {
     Lock lock(directory_);
     const auto dir = state_directory(directory_);
     const auto name = remote_name(report.target);
-    const auto actual = load(dir.handle.value, name);
+    const auto actual = load(dir.handle.value, name, state_limit);
     const auto expected = report.scan.previous ?
         std::optional(serialize_remote(report.previous_commit, *report.scan.previous)) : std::nullopt;
     if (actual != expected) throw Failed("remote baseline changed");
@@ -434,7 +436,7 @@ void State::approve(const fs::path& root, const Scan& reviewed) const {
     const auto dir = state_directory(directory_);
     if (dir.type != Entry::directory) throw Failed("state path");
     const auto name = baseline_name(root);
-    const auto actual = load(dir.handle.value, name);
+    const auto actual = load(dir.handle.value, name, state_limit);
     const auto expected = reviewed.previous ? std::optional(serialize(*reviewed.previous)) : std::nullopt;
     if (actual != expected) throw Failed("baseline changed");
     save(directory_, name, serialize(reviewed.snapshot));

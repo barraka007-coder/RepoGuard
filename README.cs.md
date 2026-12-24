@@ -24,6 +24,10 @@ Pro hromadné schválení označte více položek v seznamu **Sledované repozit
 
 Sledování pokrývá místní složku repozitáře a její podadresáře. Po přesunu repozitáře přidejte novou cestu a zapněte sledování znovu. Externí soubory včetně povolených metadat worktree se kontrolují při změně uvnitř repozitáře nebo při ruční kontrole.
 
+Kapacita verze 1.0.6: **10 000 repozitářů**, **1 000 000 kontrolovaných souborů na repozitář**, **1 000 000 nálezů** a textová analýza souborů do **16 MiB**. Ukládání výchozích stavů i hromadné přezkoumání používají stejné limity. Jde o maximální kapacity, nikoli o záruku výkonu při jejich úplném využití. Větší soubory se celé hashují, ale neúplná textová analýza brání schválení nového výchozího stavu. [Podrobné limity](docs/CAPACITY.md)
+
+Verze 1.0.7 navíc čte podporovaná deklarovaná kódování Pythonu včetně Big5 a eviduje místní symbolické odkazy typu pytest current bez jejich následování. Jejich skutečný sousední cíl musí být samostatně zkontrolován. Nepodporovaná kódování a nebezpečné odkazy nadále znamenají neúplnou kontrolu. [Podrobné hranice podpory](docs/COMPATIBILITY.md)
+
 ## Chráněné spuštění CLI Codex
 
 Vyberte repozitář a klikněte na **Spustit agenta**. Při prvním použití vyberte důvěryhodné samostatné CLI Codex pro Windows v nabídce **Nastavení → Agent…**. Aplikace zkusí pevně určené místní instalační cesty a uloží otisk vybraného souboru. Po aktualizaci CLI vyberte nový soubor znovu.

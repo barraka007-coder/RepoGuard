@@ -1,9 +1,12 @@
 #include "files.hpp"
+#include "limits.hpp"
 #include <bcrypt.h>
 #include <winternl.h>
+#include <winioctl.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -159,6 +162,54 @@ Opened open_child(HANDLE parent, std::wstring_view name, bool watch) {
 
 Opened child(HANDLE parent, std::wstring_view name) { return open_child(parent, name, false); }
 
+std::optional<DirectoryAlias> directory_alias(HANDLE parent, std::wstring_view name, const fs::path& directory) {
+    if (!valid_remote_free_name(name)) return {};
+    UNICODE_STRING string{};
+    string.Buffer = const_cast<PWSTR>(name.data());
+    string.Length = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+    string.MaximumLength = string.Length;
+    OBJECT_ATTRIBUTES attributes{};
+    InitializeObjectAttributes(&attributes, &string, OBJ_CASE_INSENSITIVE, parent, nullptr);
+    IO_STATUS_BLOCK io{};
+    HANDLE raw = INVALID_HANDLE_VALUE;
+    if (NtCreateFile(&raw, FILE_GENERIC_READ, &attributes, &io, nullptr, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ, open_existing, open_reparse | synchronous | directory_only, nullptr, 0) < 0) return {};
+    Handle link(raw);
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (!GetFileInformationByHandleEx(link.value, FileAttributeTagInfo, &info, sizeof info) ||
+        !(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || info.ReparseTag != IO_REPARSE_TAG_SYMLINK ||
+        GetFileType(link.value) != FILE_TYPE_DISK) return {};
+    std::array<unsigned char, MAXIMUM_REPARSE_DATA_BUFFER_SIZE> buffer{};
+    DWORD count = 0;
+    if (!DeviceIoControl(link.value, FSCTL_GET_REPARSE_POINT, nullptr, 0, buffer.data(),
+                        static_cast<DWORD>(buffer.size()), &count, nullptr) || count < 20) return {};
+    const auto word = [&](size_t offset) { WORD value{}; std::memcpy(&value, buffer.data() + offset, 2); return value; };
+    DWORD tag{}, flags{};
+    std::memcpy(&tag, buffer.data(), 4);
+    std::memcpy(&flags, buffer.data() + 16, 4);
+    const size_t offset = word(8), length = word(10), available = count - 20;
+    const size_t print_offset = word(12), print_length = word(14);
+    if (tag != IO_REPARSE_TAG_SYMLINK || word(4) + 8u != count || flags > 1 || !length ||
+        (offset | length | print_offset | print_length) % 2 || offset > available || length > available - offset ||
+        print_offset > available || print_length > available - print_offset) return {};
+    std::wstring target(length / 2, L'\0');
+    std::memcpy(target.data(), buffer.data() + 20 + offset, length);
+    // Validate UTF-16 and accept only ordinary local DOS targets or relative names.
+    (void)utf8(target);
+    if (!flags && target.starts_with(L"\\??\\")) target.erase(0, 4);
+    const fs::path path(target);
+    if (flags && (path.has_root_name() || path.has_root_directory())) return {};
+    // Do not collapse dot components: a link encountered before ".." could
+    // change the OS resolution. Relative sibling aliases must be one basename.
+    if (flags && !valid_remote_free_name(target)) return {};
+    for (const auto& part : path.relative_path())
+        if (part == L"." || part == L".." || part.empty()) return {};
+    const auto normalized = local_path(flags ? directory / path : path);
+    if (!normalized) return {};
+    return DirectoryAlias{*normalized,
+        sha256(std::string_view(reinterpret_cast<const char*>(buffer.data()), count)), count};
+}
+
 void remove_state_file(HANDLE parent, std::wstring_view name) {
     if (!valid_remote_free_name(name)) throw Failed("state removal name");
     UNICODE_STRING string{};
@@ -303,17 +354,68 @@ std::string read_small(HANDLE source, size_t limit) {
 std::string sha256(std::string_view text) { Hash hash(BCRYPT_SHA256_ALGORITHM); hash.add(text); return hash.finish(); }
 
 namespace {
-void recognize_text(Content& result) {
-    result.text_available = result.bytes <= 256 * 1024 && result.text.find('\0') == result.text.npos;
+std::string python_encoding(std::string_view text) {
+    // PEP 263 cookie on the first or second comment line. No locale fallback.
+    for (unsigned line = 0; line < 2; ++line) {
+        const auto end = text.find('\n');
+        const auto part = trim(text.substr(0, end));
+        if (!part.empty() && !part.starts_with('#')) break;
+        auto at = part.find("coding");
+        while (at != part.npos) {
+            auto value = part.substr(at + 6);
+            if (value.starts_with(':') || value.starts_with('=')) {
+                value = trim(value.substr(1));
+                const auto size = value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.");
+                auto name = lower(value.substr(0, size));
+                std::ranges::replace(name, '_', '-');
+                return name;
+            }
+            at = part.find("coding", at + 6);
+        }
+        if (end == text.npos) break;
+        text.remove_prefix(end + 1);
+    }
+    return {};
+}
+void recognize_text(Content& result, bool python) {
+    result.text_available = result.bytes <= limits::text_bytes && result.text.find('\0') == result.text.npos;
     if (result.text_available) {
-        if (result.text.starts_with("\xef\xbb\xbf")) result.text.erase(0, 3);
-        try { wide(result.text); }
-        catch (const Failed&) { result.text_available = false; }
+        const bool bom = result.text.starts_with("\xef\xbb\xbf");
+        if (bom) result.text.erase(0, 3);
+        const auto encoding = python ? python_encoding(result.text) : std::string{};
+        try {
+            if (encoding.empty() || encoding == "utf-8" || encoding == "utf8") (void)wide(result.text);
+            else {
+                if (bom) throw Failed("encoding conflict");
+                UINT page = 0;
+                if (encoding == "big5" || encoding == "big5-tw" || encoding == "cp950" || encoding == "950") page = 950;
+                else if (encoding == "cp1250" || encoding == "windows-1250") page = 1250;
+                else if (encoding == "cp1252" || encoding == "windows-1252") page = 1252;
+                else if (encoding == "latin-1" || encoding == "latin1" || encoding == "iso-8859-1" ||
+                         encoding == "iso8859-1") page = 28591;
+                else if (encoding == "ascii" || encoding == "us-ascii") {
+                    if (std::ranges::any_of(result.text, [](unsigned char ch) { return ch > 127; }))
+                        throw Failed("ASCII source");
+                    page = CP_UTF8;
+                }
+                else throw Failed("unsupported encoding");
+                const auto size = static_cast<int>(result.text.size());
+                const auto count = MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, result.text.data(), size, nullptr, 0);
+                if (!count) throw Failed("source encoding");
+                std::wstring decoded(static_cast<size_t>(count), L'\0');
+                if (!MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, result.text.data(), size, decoded.data(), count))
+                    throw Failed("source encoding");
+                auto converted = utf8(decoded);
+                if (converted.size() > limits::text_bytes || converted.find('\0') != converted.npos)
+                    throw Failed("decoded text bound");
+                result.text = std::move(converted);
+            }
+        } catch (const Failed&) { result.text_available = false; result.encoding_failed = true; }
     }
     if (!result.text_available) result.text.clear();
 }
 }
-Content inspect_blob(std::string bytes) {
+Content inspect_blob(std::string bytes, bool python) {
     Content result;
     result.bytes = bytes.size();
     result.digest = sha256(bytes);
@@ -321,13 +423,13 @@ Content inspect_blob(std::string bytes) {
     hash.add("blob " + std::to_string(result.bytes) + '\0');
     hash.add(bytes);
     result.blob = hash.finish();
-    if (result.bytes <= 256 * 1024) result.text = std::move(bytes);
-    recognize_text(result);
+    if (result.bytes <= limits::text_bytes) result.text = std::move(bytes);
+    recognize_text(result, python);
     return result;
 }
 
-Content inspect(HANDLE source, bool git_blob, std::stop_token stop) {
-    constexpr size_t text_limit = 256 * 1024;
+Content inspect(HANDLE source, bool git_blob, std::stop_token stop, bool python) {
+    constexpr size_t text_limit = limits::text_bytes;
     Content result;
     result.bytes = length(source);
     Hash hash(BCRYPT_SHA256_ALGORITHM);
@@ -356,7 +458,7 @@ Content inspect(HANDLE source, bool git_blob, std::stop_token stop) {
     if (seen != result.bytes || length(source) != result.bytes) throw Failed("unstable file");
     result.digest = hash.finish();
     if (blob) result.blob = blob->finish();
-    recognize_text(result);
+    recognize_text(result, python);
     return result;
 }
 

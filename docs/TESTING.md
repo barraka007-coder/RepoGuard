@@ -6,7 +6,7 @@ Configure with CMake and run CTest against the Release configuration.
     cmake --build build --config Release
     ctest --test-dir build -C Release --output-on-failure
 
-The core suite generates unique temporary directories under the CTest working directory. Fixtures hold synthetic content. No Git hooks, workflow steps or script fixtures are executed.
+From 1.0.6, the core and capacity suites generate unique temporary directories under the system temporary directory. Fixtures hold synthetic content. No Git hooks, workflow steps or script fixtures are executed.
 
 | Area | Verified cases |
 |---|---|
@@ -33,6 +33,38 @@ Tests cover clean automatic authorization, critical rejection, exact single-laun
 ## Folder picker verification
 
 The 0.2.1 GUI check used a test-build catalog under the build directory. It opened the native folder picker from **Browse…**, **Add repository** and **Find in folder**, canceled without adding entries, added a repository with a Unicode name and found a nested Git repository through the picker. Both CTest suites also passed.
+
+## Encoding and directory alias compatibility in 1.0.7
+
+All six Release CTest scenarios passed in the final run (101.67 s total): core, compatibility, capacity, watch, GitHub and Guarded Launch.
+
+The compatibility scenario covers declared Big5, Latin-1, Windows-1250/1252 and ASCII; second-line cookies; absent or unsupported declarations; invalid byte sequences; and conflicting UTF-8 BOMs. Local and virtual content retain identical original-byte hashes. The mock GitHub suite also verifies that a JSON blob and Python blob sharing the same raw hash do not share the wrong decoding result.
+
+Absolute and relative sibling directory links are fingerprinted without traversal, and detection still finds suspicious instructions in the ordinary target. Tests verify direct link traversal remains blocked, metadata survives batch staging, and retargeting changes the baseline digest. External, dangling, self/cyclic, dot-component, ignored-target, nested-Git and sensitive-tree aliases remain incomplete. The existing junction/hard-link regression remains in the core suite. Guarded Launch tests reject a preflight after an alias is retargeted and verify that no child was started by that rejected launch.
+
+An isolated native GUI test completed both synthetic cases, opened batch details in English and Czech, switched to dark mode and explicitly approved both fixture baselines. Both check marks appeared and the temporary review file was removed. It used a separate catalog and mutex.
+
+Read-only diagnosis of the two user-reported working trees also completed: repository A contained 91 snapshot entries including 37 link fingerprints (0.086 s), and repository B contained 20,280 inspected files (4.324 s). Only the no-approved-baseline information remained. These are actual local read-only scans, not synthetic tests; they did not save or approve user baselines or execute repository code. Timings are single warm-cache observations.
+
+For a manual check, install 1.0.7, select each previously failing repository and click **Check**. Pytest aliases should be informational with an explanation, and the declared Big5 fixture should no longer be an encoding gap. Review the completed results before explicitly approving the baseline.
+
+## Large capacity in 1.0.6
+
+All five Release CTest scenarios passed: core, capacity, watch, GitHub and Guarded Launch (100.14 s total in the final run). The capacity scenario uses real temporary filesystem fixtures to discover 2,200 repositories, persist and reload their watch choices, scan 25,003 files with 25,002 findings, stage and reopen the detailed review, explicitly approve the baseline, reload it and rescan without changes. A custom virtual environment contains a 310,000-byte inert Python fixture. A 25,000-field configuration also parses without an incomplete-analysis finding.
+
+Separate synthetic snapshot metadata exercises a 23,238,969-byte baseline with 30,000 long keys, including reload and stale-checked replacement. These keys are metadata, not 30,000 long filesystem paths. Both local and virtual content paths analyze exactly 16 MiB of text; a file one byte larger remains incomplete and cannot be approved. A cancellation request made during a large scan was observed after 22.4 ms in one run. The existing suites retain malformed state, reparse/hardlink boundaries, preflight invalidation, denied launches, rate limits, offline behavior and token validation checks.
+
+Mock GitHub coverage additionally parses 50,402 tree entries and analyzes 402 relevant files, crossing the previous response, entry, node, candidate and text limits. No network request or real token is used in this capacity scenario.
+
+An isolated copy of the native GUI, with its own mutex and temporary catalog, discovered and armed 300 subscriptions, drained writes across all 300 roots, restored them after restart, and picked up one added repository without duplicating watches. Another GUI run prepared three repositories with 26,083 findings; one contained 13,000 workflow files. Opening that repository's detailed review verified the exact row count before confirming all three baselines. Temporary review cleanup, check marks alongside a later change and check marks after restart all passed. The driver sampled the large list less frequently to avoid starving low-priority window timer messages with synchronous inspection messages.
+
+User repositories, installed settings and baseline approvals were untouched. A transient MSBuild tracking-file sharing error was resolved by retrying the build. No antivirus detection dialog was observed during this run; its cause was not attributed to an antivirus, and no security settings were changed. Capacity testing does not establish performance at one million files or 10,000 simultaneous subscriptions. [Measurements](BENCHMARKS.md#106-large-capacity) · [Ceilings](CAPACITY.md)
+
+Manual check: upgrade with the local 1.0.6 installer, verify the heading version, select the repositories that previously hit the limit and run **Check**. Inspect the results, then explicitly prepare and confirm their baselines. Restart and check the approval marks. Resize the window and switch both themes/languages to check the inherited toolbar repaint fix.
+
+## Window resizing in 1.0.5
+
+An isolated Win32 check exercised 24 size changes across Czech and English and both themes. All eight toolbar buttons were scheduled for repaint after each resize, including disabled buttons, and their rectangles stayed separate. A second check compared the toolbar immediately after resizing with an explicit full repaint. The two uncovered on-screen samples matched. Overlapped samples were excluded. All four regression scenarios passed with fixtures in the system temporary directory.
 
 ## Large baseline reviews in 1.0.4
 

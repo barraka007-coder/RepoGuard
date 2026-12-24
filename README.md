@@ -24,6 +24,10 @@ To approve baselines together, select several entries in **Watched repositories*
 
 Watching covers the local repository subtree. After moving a repository, add its new path and enable watching there. External locations, including authorized linked-worktree metadata, are checked during scans triggered by the repository or by the user.
 
+Capacity in 1.0.6: **10,000 repositories**, **1,000,000 inspected files per repository**, **1,000,000 findings** and text analysis through **16 MiB per file**. Baseline persistence and batch review use the same capacities. These are ceilings, not measured performance guarantees. [Capacity and resource bounds](docs/CAPACITY.md)
+
+Version 1.0.7 also handles supported Python encoding declarations, including Big5, and fingerprints local pytest-style sibling aliases without following them. Unsupported encodings and unsafe links still leave coverage incomplete. [Compatibility and safety boundaries](docs/COMPATIBILITY.md)
+
 ## Guarded Launch for Codex CLI
 
 Select the repository and click **Launch agent**. On the first use, choose a trusted standalone Windows Codex CLI in **Settings → Agent…**. The app searches fixed local installation paths and confirms the selected executable's SHA-256. When the CLI changes, select its updated executable again.

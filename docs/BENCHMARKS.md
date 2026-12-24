@@ -2,6 +2,38 @@
 
 Measured locally on 20 December 2026 using Windows 11 25H2 build 26200, an AMD Ryzen 5 3600 with 12 logical processors, and a local NTFS volume. Both executables were built for x64 with CMake and MSVC 19.44 in Release configuration. The benchmark fixtures were written immediately before scanning, so the results represent warm-cache conditions. No cold-cache or multi-machine measurement was performed.
 
+## 1.0.7 encoding and alias compatibility
+
+The same 402-file synthetic throughput corpus measured 0.1497 s elapsed, 0.1563 CPU seconds and 9,888 KiB peak working set. Version 1.0.6 measured 0.1479 s and 9,820 KiB peak for this corpus. These single warm-cache samples do not establish a performance difference.
+
+Two read-only scans of each user-reported working tree completed: repository A (91 snapshot entries including 37 link metadata fingerprints) took 0.063–0.086 s, and repository B (20,280 inspected files) took 4.324–4.483 s. These real-tree timings include their existing local contents and warm-cache conditions. They are separate from synthetic benchmark results and did not update user baselines.
+
+The fix adds no background thread or polling mechanism. No new long-duration idle measurement was performed for 1.0.7; the 1.0.6 idle figures below remain their original measured samples.
+
+## 1.0.6 large capacity
+
+Measured on 23 December 2026 on the same host class, using Release x64, MSVC 19.44, warm-cache synthetic files under the system temporary directory and isolated native GUI state. Limits are not preallocated. Timings exclude fixture creation and cleanup; native GUI intervals include driver observation latency. These are single samples unless a range is stated.
+
+| Operation | Measured result |
+|---|---|
+| Discover 2,200 repositories and persist/reload watch choices | 3.719–3.807 s (two runs) |
+| Scan 25,003 files with 25,002 findings | 5.341–5.613 s elapsed; 5.344–5.594 CPU seconds (two runs) |
+| Stage/detail/save/reload and rescan the large repository | 4.056–4.199 s (two runs) |
+| Capacity test process peak working set | 283,540–283,560 KiB, including multiple retained test results, synthetic metadata and text-boundary copies; not scanner-only RAM |
+| Mid-scan cancellation, including 20 ms request delay | 22.4 ms |
+| Arm 300 watches with discovery and initial scans | 5.945 s elapsed; 3.063 CPU seconds |
+| 300 subscriptions idle for 3.000 s | 0.000 measured CPU seconds; 22,508 KiB working set |
+| Write to and rescan 300 watched repositories | 5.202 s elapsed; 2.484 CPU seconds |
+| Restore 300 subscriptions and inspect after restart | 5.555 s |
+| Prepare three GUI baseline reviews with 26,083 findings | 2.069 s elapsed; 2.062 CPU seconds; 22,720 KiB working set before expanding details |
+| Mock GitHub: 50,402 tree entries, 402 relevant files, 409 requests | 0.400 s; no real network latency |
+| Existing 402-file / 68,747,271-byte local scan corpus | 0.148 s elapsed; 0.141 CPU seconds; 443.2 MiB/s; 9,820 KiB peak working set |
+| Existing mock GitHub corpus: 253 files, 260 requests | 59.76 ms elapsed; 62.50 ms CPU; 26,444 KiB peak including mock fixture memory |
+
+For comparison, 1.0.2 measured zero CPU seconds over three idle seconds with 40 watches and 18,928 KiB RAM. M2 measured zero over 15 idle seconds with two watches and 11,252 KiB RAM. The new run has 300 watches, so these are different workloads; it demonstrates event-driven idle behavior without establishing a per-watch scaling law. The older 1.0.4 review used 10,803 findings and measured 0.539 s / 16,688 KiB. The larger 1.0.6 batch has 26,083 findings and includes one repository beyond the old 12,000-file ceiling.
+
+The M1 402-file corpus measured 0.123–0.130 s and 8,460–8,464 KiB peak. In 1.0.6 the same 64 MiB script-shaped file is fully hashed but explicitly leaves text coverage incomplete, because the text ceiling is 16 MiB. The baseline byte-limit test uses generated metadata and is not a disk scan throughput measurement. Maximum ceilings were not benchmarked. Timer resolution and background system activity limit precision.
+
 ## 1.0.4 large baseline review
 
 An isolated GUI run with three synthetic repositories and 10,803 findings completed batch review preparation in 0.539 seconds elapsed and 0.516 CPU seconds. Its working set immediately after preparation measured 16,688 KiB. Expanding one repository loaded only that repository's details. This is a single warm-cache run and does not include confirmation or saving the final baselines.

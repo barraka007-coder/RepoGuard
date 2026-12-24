@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "limits.hpp"
 #include <psapi.h>
 #include <algorithm>
 #include <fstream>
@@ -163,7 +164,7 @@ void tests(const Rules& rules, const fs::path& data, bool benchmark) {
     mock.setup();
     mock.routes[""] = {302, ""};
     require(!inspect_github(target, rules, get).scan.complete, "redirect not followed");
-    mock.routes[""] = {200, std::string(256 * 1024 + 1, ' ')};
+    mock.routes[""] = {200, std::string(limits::remote_response_bytes + 1, ' ')};
     require(!inspect_github(target, rules, get).scan.complete, "response bound");
     mock.setup();
     mock.broken_blob = true;
@@ -194,4 +195,31 @@ void tests(const Rules& rules, const fs::path& data, bool benchmark) {
 }
 void github_checks(const Rules& rules, const fs::path& fixture, bool benchmark) {
     tests(rules, fixture, benchmark);
+    if (!benchmark) {
+        const std::string source = "# coding: big5\n# " + std::string("\xa4\xa4\xa4\xe5") + "\nvalue=1\n";
+        Mock encoded;
+        encoded.file(".codex/a.json", source);
+        encoded.file(".codex/b.py", source);
+        encoded.setup();
+        const auto mixed = inspect_github({*github_repo("test-owner/project"), "main"}, rules, encoded.transport());
+        require(!mixed.scan.complete && has(mixed, Reason::text_encoding) &&
+                !mixed.scan.snapshot.files.at(L".codex\\b.py").shape.empty() &&
+                mixed.scan.snapshot.files.at(L".codex\\b.py").hash == sha256(source),
+                "remote encoding handling and blob cache separate Python from JSON");
+        Mock large;
+        for (unsigned i = 0; i < 50000; ++i)
+            large.entries += (large.entries.empty() ? "" : ",") + std::string("{\"path\":\"docs/fixture-") +
+                std::to_string(i) + ".dat\",\"mode\":\"100644\",\"type\":\"blob\",\"size\":0,\"sha\":\"" +
+                std::string(40, '3') + "\"}";
+        for (unsigned i = 0; i < 401; ++i)
+            large.file(".codex/fixture-" + std::to_string(i) + ".txt", "# Inert fixture " + std::to_string(i));
+        large.file(".codex/large.txt", std::string(310000, '#'));
+        large.setup();
+        const auto start = std::chrono::steady_clock::now();
+        const auto report = inspect_github({*github_repo("test-owner/project"), "main"}, rules, large.transport());
+        require(report.scan.complete && report.scan.snapshot.files.size() == 402,
+                "large REST tree, JSON node count, candidate count and text capacity");
+        std::cout << "Mock GitHub capacity: 50402 tree entries, 402 files, " << large.requests << " requests, "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
+    }
 }

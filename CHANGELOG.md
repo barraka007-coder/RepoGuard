@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.7 · Python encodings and local test aliases
+
+- Inspect Python source with supported declared encodings, including the Big5 joblib fixture, while retaining hashes of the original bytes.
+- Fingerprint ordinary sibling directory symlinks, such as pytest current aliases, after verifying that their real targets were independently inspected. Never traverse the links.
+- Keep unsafe links and unsupported encodings incomplete, with a specific encoding explanation in Czech and English.
+- Cover alias retargeting in baseline comparison and guarded preflight invalidation, and preserve the higher 1.0.6 capacities.
+
+## 1.0.6 · Large repository capacity
+
+- Share substantially larger capacities across discovery, local and GitHub inspection, baseline storage and review loading.
+- Support catalogs of 10,000 repositories, up to 1,000,000 inspected files per repository and text analysis through 16 MiB per file.
+- Preserve streamed hashing, cancellable scanning and sequential batch reviews. Reduce intermediate repainting when loading large finding lists.
+- Refuse baseline approval when text analysis is incomplete and identify oversized text and file-count limits in details.
+- Add capacity regression coverage beyond the previous repository, file, finding, text and baseline byte limits.
+
+## 1.0.5 · Window resizing
+
+- Repaint the toolbar and the surrounding window together after resizing to clear stale button fragments.
+
 ## 1.0.4 · Large baseline reviews
 
 - Hold batch reviews in a temporary local file and load details one repository at a time.

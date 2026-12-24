@@ -11,7 +11,8 @@ enum class Reason {
     incomplete, unreadable, malformed, no_baseline, scope_changed,
     added, modified, removed, renamed, agent_configuration, unsafe_agent_settings,
     remote_network, remote_denied, remote_limit, remote_invalid, branch_open, branch_protected,
-    rules_available, protection_unknown, owners_missing, owners_present, branch_default
+    rules_available, protection_unknown, owners_missing, owners_present, branch_default,
+    directory_alias, text_encoding
 };
 struct Finding {
     Level level;

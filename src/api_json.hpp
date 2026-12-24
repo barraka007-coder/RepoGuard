@@ -1,4 +1,5 @@
 #pragma once
+#include "limits.hpp"
 #include "github.hpp"
 #include <charconv>
 #include <variant>
@@ -79,7 +80,7 @@ class Parser {
         while (true) {
             const char ch = next();
             if (ch == '"') return out;
-            if (static_cast<unsigned char>(ch) < 32 || out.size() >= 512 * 1024) bad();
+            if (static_cast<unsigned char>(ch) < 32 || out.size() >= limits::text_bytes) bad();
             if (ch != '\\') { out += ch; continue; }
             const auto escape = next();
             constexpr std::string_view from = "\"\\/bfnrt", to = "\"\\/\b\f\n\r\t";
@@ -101,7 +102,7 @@ class Parser {
         data_.remove_prefix(offset == data_.npos ? data_.size() : offset);
     }
     Json value(unsigned depth) {
-        if (++nodes_ > 240000 || depth > 48) bad();
+        if (++nodes_ > limits::api_json_nodes || depth > 48) bad();
         if (nodes_ % 512 == 0) checkpoint(stop_);
         whitespace();
         if (data_.empty()) bad();

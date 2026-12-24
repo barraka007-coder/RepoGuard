@@ -1,4 +1,5 @@
 #include "launch.hpp"
+#include "limits.hpp"
 #include <shlobj.h>
 #include <algorithm>
 #include <utility>
@@ -162,7 +163,7 @@ std::vector<std::shared_ptr<DirectoryWatch>> guard_watches(const fs::path& repo,
         if (!parent.has_relative_path()) throw Failed("external watch root");
         groups[parent].push_back(path.lexically_relative(parent).native());
     }
-    if (groups.size() > 24) throw Failed("watch scope limit");
+    if (groups.size() > limits::agent_scopes) throw Failed("watch scope limit");
     std::vector<std::shared_ptr<DirectoryWatch>> result;
     for (auto& [root, filter] : groups)
         result.push_back(std::make_shared<DirectoryWatch>(root, owner, message, token, std::move(filter)));

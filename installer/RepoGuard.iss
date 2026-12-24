@@ -5,7 +5,7 @@
   #error Specify /DArtifactDir with the release output directory
 #endif
 #ifndef Version
-  #define Version "1.0.4"
+  #define Version "1.0.7"
 #endif
 #ifndef SetupName
   #define SetupName "RepoGuard-v" + Version + "-Setup-x64"

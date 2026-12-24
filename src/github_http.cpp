@@ -1,4 +1,5 @@
 #include "github.hpp"
+#include "limits.hpp"
 #include <winhttp.h>
 #include <wincred.h>
 #include <algorithm>
@@ -81,7 +82,7 @@ public:
         const auto accept = raw ? L"Accept: application/vnd.github.raw+json\r\n" :
                                   L"Accept: application/vnd.github+json\r\n";
         std::wstring headers = std::wstring(accept) + L"X-GitHub-Api-Version: 2026-03-10\r\n";
-        const bool cacheable = !raw && limit <= 256 * 1024;
+        const bool cacheable = !raw && limit <= limits::remote_response_bytes;
         const auto cached = cacheable ? metadata_.find(path) : metadata_.end();
         if (cached != metadata_.end()) headers += L"If-None-Match: " + cached->second.tag + L"\r\n";
         require(WinHttpAddRequestHeaders(request.handle, headers.c_str(), static_cast<DWORD>(headers.size()),

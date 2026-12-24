@@ -1,12 +1,14 @@
-# RepoGuard 1.0.4
+# RepoGuard 1.0.7
 
-RepoGuard 1.0.4 is the latest Windows 11 x64 update under the MIT license. It includes the repository management changes from 1.0.1–1.0.3. [Full changelog](../CHANGELOG.md)
+Windows x64 update under the MIT license. [Changelog](../CHANGELOG.md)
 
-- Use **Watch folder** to discover and monitor the repositories already inside a parent folder. Run it again to pick up repositories added later. The previous eight-watch limit has been removed.
-- Find and manage repositories in separate **Found repositories** and **Watched repositories** lists. Use Ctrl or Shift to select several entries. **Remove** forgets the entries and preserves their Git folders and baselines.
-- Select several watched repositories or press Ctrl+A with the list focused. **Approve baselines** prepares a summary per repository. Open its findings with a double-click or Enter, then use **Confirm baselines** to save the group. Large reviews keep their results in a temporary local file and load details one repository at a time.
-- A check mark marks a repository with a saved baseline. The window shows the application version beside the RepoGuard heading.
+- Read supported Python encoding declarations, including Big5/CP950, while keeping original-byte hashes and sizes.
+- Fingerprint local sibling directory aliases such as pytest current links without following them. Their actual targets must have been inspected through ordinary checked traversal.
+- Keep unsafe links and unsupported encodings incomplete, with specific Czech and English explanations.
+- Preserve the larger 1.0.6 capacities and the 1.0.5 toolbar repaint fix.
 
-The update preserves repository entries, watch choices and baselines. The installer and portable application are unsigned. The GitHub release includes SHA-256 checksums for both packages. [Installation guide](../README.md) · [Threat model](THREAT_MODEL.md)
+Both user-reported working trees completed read-only diagnosis. No user baseline was approved or changed. All six CTest scenarios and an isolated native GUI batch approval test passed. Tests include retarget detection and guarded preflight invalidation, external/cyclic/sensitive link refusal, strict decoding, raw-byte hash preservation and GitHub cache separation. [Testing](TESTING.md) · [Compatibility boundaries](COMPATIBILITY.md)
 
-The batch approval was verified with 10,803 findings, including the saved-baseline check marks after restart. All four regression cases passed with fixtures in the system temporary directory. [Test results](TESTING.md) · [Benchmarks](BENCHMARKS.md)
+Upgrade, run **Check** on the affected repositories, review their complete results and approve their baselines explicitly. Repository files are never rewritten to change encoding or links. Other unsupported link types or encodings still remain unverified.
+
+The installer and portable ZIP are unsigned and have SHA-256 checksums. They preserve existing settings and baselines and exclude test programs and fixtures. [Download RepoGuard 1.0.7](https://github.com/barraka007-coder/RepoGuard/releases/tag/v1.0.7).

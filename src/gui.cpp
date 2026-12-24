@@ -2,6 +2,7 @@
 #include "desktop.hpp"
 #include "prompt.hpp"
 #include "state.hpp"
+#include "limits.hpp"
 #include "watch.hpp"
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -168,6 +169,12 @@ class Window {
         case Reason::owners_missing: return t(L"CODEOWNERS is missing from the standard locations.", L"CODEOWNERS na obvyklých místech chybí.");
         case Reason::owners_present: return t(L"CODEOWNERS is present in the commit. Its enforcement depends on branch settings.", L"Commit obsahuje CODEOWNERS. Vynucení závisí na nastavení větve.");
         case Reason::branch_default: return t(L"The repository default branch was selected.", L"Byla vybrána výchozí větev repozitáře.");
+        case Reason::directory_alias: return t(
+            L"Symbolic directory alias fingerprinted without following it. Its local sibling target was inspected separately.",
+            L"Symbolický odkaz na složku byl opatřen otiskem bez následování. Jeho místní sousední cíl byl zkontrolován samostatně.");
+        case Reason::text_encoding: return t(
+            L"Text encoding is unsupported or invalid. Python source requires a supported, valid coding declaration. Raw bytes were hashed; text inspection is incomplete.",
+            L"Kódování textu není podporované nebo je neplatné. Python vyžaduje podporovanou platnou deklaraci coding. Původní bajty byly hashovány; textová kontrola je neúplná.");
         case Reason::exact_blob: return t(L"Exact Git blob fingerprint published for AI Hulud.", L"Přesná shoda s publikovaným otiskem objektu Git kampaně AI Hulud.");
         case Reason::campaign_action: return t(L"Action name matches a name reported in the AI Hulud campaign.", L"Název Action odpovídá názvu zaznamenanému u kampaně AI Hulud.");
         case Reason::campaign_loader: return t(L"Path and configuration or file size match an AI Hulud pattern.", L"Cesta a konfigurace nebo velikost souboru odpovídají vzoru kampaně AI Hulud.");
@@ -338,7 +345,6 @@ class Window {
     }
     void layout(int width, int height) {
         const int edge = px(16), gap = px(8), button = px(144), row = px(31);
-        auto move = [](HWND hwnd, int x, int y, int w, int h) { MoveWindow(hwnd, x, y, w, h, TRUE); };
         const int right = width - edge, usable = right - edge;
         const int repo_w = std::clamp(usable / 3, px(205), px(380));
         const int split_x = edge + repo_w + gap * 2;
@@ -351,38 +357,57 @@ class Window {
         const int launch_left = theme_left - gap - launch_width;
         const int github_left = launch_left - gap - github_width;
         const int version_left = edge + title_width_ + gap;
-        move(title_, edge, px(12), title_width_, px(38));
-        move(version_, version_left, px(12), std::max(0, github_left - gap - version_left), px(38));
-        move(github_button_, github_left, edge, github_width, row);
-        move(launch_, launch_left, edge, launch_width, row);
-        move(theme_, theme_left, edge, theme_width, row);
-        move(language_, language_left, edge, language_width, row);
         const int browse_left = right - 3 * (button + gap) - px(102);
-        move(input_, edge, px(60), browse_left - edge - gap, row);
-        move(browse_, browse_left, px(60), px(102), row);
-        move(add_, right - 3 * button - 2 * gap, px(60), button, row);
-        move(find_, right - 2 * button - gap, px(60), button, row);
-        move(watch_folder_, right - button, px(60), button, row);
-        move(repos_label_, edge, px(97), repo_w, px(20));
-        move(findings_label_, split_x, px(97), right_w, px(20));
         const int actions = content + (bottom - content - row - px(31)) / 2;
         const int action_width = (repo_w - gap) / 2;
-        move(list_, edge, content, repo_w, actions - content - gap);
-        move(watch_button_, edge, actions, action_width, row);
-        move(remove_button_, edge + action_width + gap, actions, repo_w - action_width - gap, row);
-        move(watched_label_, edge, actions + row + gap, repo_w, px(20));
         const int watched_top = actions + row + gap + px(21);
-        move(watched_list_, edge, watched_top, repo_w, bottom - watched_top);
-        move(findings_, split_x, content, right_w, middle - content);
-        move(detail_label_, split_x, middle + gap, right_w, px(20));
-        move(detail_, split_x, middle + gap + px(21), right_w, bottom - middle - gap - px(21));
-        move(run_, edge, bottom + gap, px(108), row);
-        move(stop_, edge + px(108) + gap, bottom + gap, px(90), row);
-        move(unwatch_button_, edge + px(198) + 2 * gap, bottom + gap, px(140), row);
-        move(approve_, right - px(166), bottom + gap, px(166), row);
-        move(access_, right - px(166) - button - gap, bottom + gap, button, row);
-        move(status_, edge, height - px(54), usable, px(24));
-        move(watch_status_, edge, height - px(30), usable, px(24));
+
+        struct Placement { HWND control; int x, y, width, height; };
+        const Placement placements[] = {
+            {title_, edge, px(12), title_width_, px(38)},
+            {version_, version_left, px(12), github_left - gap - version_left, px(38)},
+            {github_button_, github_left, edge, github_width, row},
+            {launch_, launch_left, edge, launch_width, row},
+            {theme_, theme_left, edge, theme_width, row},
+            {language_, language_left, edge, language_width, row},
+            {input_, edge, px(60), browse_left - edge - gap, row},
+            {browse_, browse_left, px(60), px(102), row},
+            {add_, right - 3 * button - 2 * gap, px(60), button, row},
+            {find_, right - 2 * button - gap, px(60), button, row},
+            {watch_folder_, right - button, px(60), button, row},
+            {repos_label_, edge, px(97), repo_w, px(20)},
+            {findings_label_, split_x, px(97), right_w, px(20)},
+            {list_, edge, content, repo_w, actions - content - gap},
+            {watch_button_, edge, actions, action_width, row},
+            {remove_button_, edge + action_width + gap, actions, repo_w - action_width - gap, row},
+            {watched_label_, edge, actions + row + gap, repo_w, px(20)},
+            {watched_list_, edge, watched_top, repo_w, bottom - watched_top},
+            {findings_, split_x, content, right_w, middle - content},
+            {detail_label_, split_x, middle + gap, right_w, px(20)},
+            {detail_, split_x, middle + gap + px(21), right_w, bottom - middle - gap - px(21)},
+            {run_, edge, bottom + gap, px(108), row},
+            {stop_, edge + px(108) + gap, bottom + gap, px(90), row},
+            {unwatch_button_, edge + px(198) + 2 * gap, bottom + gap, px(140), row},
+            {approve_, right - px(166), bottom + gap, px(166), row},
+            {access_, right - px(166) - button - gap, bottom + gap, button, row},
+            {status_, edge, height - px(54), usable, px(24)},
+            {watch_status_, edge, height - px(30), usable, px(24)}
+        };
+
+        // Move every child before repainting so old button pixels cannot be copied into a neighbor.
+        constexpr UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
+        auto defer = BeginDeferWindowPos(static_cast<int>(std::size(placements)));
+        for (const auto& place : placements) {
+            if (!defer) break;
+            defer = DeferWindowPos(defer, place.control, nullptr, place.x, place.y,
+                std::max(0, place.width), std::max(0, place.height), flags);
+        }
+        if (!defer || !EndDeferWindowPos(defer)) {
+            for (const auto& place : placements)
+                SetWindowPos(place.control, nullptr, place.x, place.y,
+                    std::max(0, place.width), std::max(0, place.height), flags);
+        }
+        RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
     HWND pane(const Repo& repo) const {
         return repo.watch || repo.manual_watch || repo.path == session_repo_ ? watched_list_ : list_;
@@ -541,6 +566,7 @@ class Window {
     }
     void append_rows(const Scan& scan, std::optional<size_t> batch = {}) {
         const auto first = rows_.size();
+        rows_.reserve(first + scan.findings.size() + scan.changes.size());
         for (const auto& finding : scan.findings) rows_.push_back({finding, {}, batch});
         std::ranges::stable_sort(rows_.begin() + static_cast<ptrdiff_t>(first), rows_.end(), {},
                                 [](const Row& row) { return row.finding.level; });
@@ -548,6 +574,11 @@ class Window {
             rows_.push_back({{Level::change, item.reason, item.path, {}, {}, false}, item.old_path, batch});
     }
     void render() {
+        struct ListRepaint {
+            HWND window;
+            explicit ListRepaint(HWND control) : window(control) { SendMessageW(window, WM_SETREDRAW, FALSE, 0); }
+            ~ListRepaint() { SendMessageW(window, WM_SETREDRAW, TRUE, 0); InvalidateRect(window, nullptr, TRUE); }
+        } repaint(findings_);
         rows_.clear();
         SendMessageW(findings_, LB_RESETCONTENT, 0, 0);
         SetWindowTextW(findings_label_, remote_report_ ?
@@ -579,7 +610,8 @@ class Window {
                 label += std::wstring(level(item.level)) + L"  |  " + safe_display(item.path);
                 if (item.level == Level::change) label += L"  |  " + std::wstring(reason(item.reason));
             }
-            SendMessageW(findings_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            const auto inserted = SendMessageW(findings_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (inserted == LB_ERR || inserted == LB_ERRSPACE) throw Failed("findings list allocation");
         }
         SendMessageW(findings_, LB_SETHORIZONTALEXTENT, px(2400), 0);
         if (!rows_.empty()) SendMessageW(findings_, LB_SETCURSEL, selected, 0);
@@ -807,7 +839,7 @@ class Window {
         size_t fresh = 0;
         for (const auto& finding : result.findings) {
             if (finding.level != Level::indicator && finding.level != Level::suspicious) continue;
-            if (repo.notified.size() >= 2048) break;
+            if (repo.notified.size() >= limits::findings) break;
             if (repo.notified.insert(session_id(finding, result.snapshot)).second) ++fresh;
         }
         const auto now = GetTickCount64();
@@ -1916,7 +1948,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
     cls.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     if (!RegisterClassW(&cls)) return 1;
     const auto hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, cls.lpszClassName, L"RepoGuard",
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1100, 740, nullptr, nullptr, instance, &window);
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1100, 740, nullptr, nullptr, instance, &window);
     if (!hwnd) return 1;
     window.start_window(show, hidden);
     MSG message{};

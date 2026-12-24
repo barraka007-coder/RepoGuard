@@ -1,12 +1,14 @@
-# RepoGuard 1.0.4
+# RepoGuard 1.0.7
 
-RepoGuard 1.0.4 je aktualizace pro Windows 11 x64 s licencí MIT. Zahrnuje změny správy repozitářů z verzí 1.0.1 až 1.0.3. [Úplný přehled změn](../CHANGELOG.md)
+Aktualizace pro Windows x64 pod licencí MIT. [Přehled změn](../CHANGELOG.md)
 
-- **Sledovat složku** najde repozitáře v nadřazené složce a zapne jejich sledování. Až do složky přidáte další repozitáře, akci zopakujte. Původní limit osmi sledovaných repozitářů byl odstraněn.
-- Repozitáře mají oddělené seznamy **Nalezené repozitáře** a **Sledované repozitáře**. Pomocí Ctrl nebo Shift lze pracovat s více položkami. **Odebrat** vyřadí vybrané položky z evidence a zachová jejich složky Gitu i výchozí stavy.
-- Ve sledovaném seznamu vyberte více repozitářů nebo stiskněte Ctrl+A. **Schválit výchozí stavy** připraví přehled po repozitářích. Podrobnosti otevřete dvojklikem nebo klávesou Enter. Celou skupinu uložíte volbou **Potvrdit výchozí stavy**. Velké přehledy se ukládají do dočasného místního souboru a podrobnosti se načítají po jednom repozitáři.
-- Fajfka u repozitáře označuje uložený výchozí stav. Číslo verze se zobrazuje vedle nadpisu RepoGuard.
+- Čtení podporovaných deklarovaných kódování Pythonu včetně Big5/CP950. Otisky a velikosti nadále odpovídají původním bajtům souboru.
+- Evidence místních odkazů na sousední složky, například pytest current, bez jejich následování. Skutečné cíle musí být samostatně zkontrolované běžnou ověřenou cestou.
+- Nebezpečné odkazy a nepodporovaná kódování nadále znamenají neúplnou kontrolu a mají vysvětlení v češtině i angličtině.
+- Zachovány vyšší kapacity verze 1.0.6 a oprava překreslování tlačítek z verze 1.0.5.
 
-Aktualizace zachovává evidované repozitáře, sledování a výchozí stavy. Instalátor a přenosná aplikace jsou nepodepsané. Vydání na GitHubu obsahuje kontrolní součty SHA-256 pro oba balíčky. [Návod k instalaci](../README.cs.md) · [Model hrozeb](THREAT_MODEL.md)
+Kontrola obou nahlášených repozitářů proběhla úplně. Jejich soubory ani výchozí stavy nebyly změněny nebo schváleny. Prošlo všech šest scénářů CTest a izolovaný test hromadného schválení v nativním GUI. Testy zahrnují změnu cíle odkazu, zneplatnění chráněného spuštění, odmítnutí externích a cyklických odkazů, kontrolu kódování a zachování původních otisků. [Testy](TESTING.md) · [Hranice podpory](COMPATIBILITY.md)
 
-Hromadné schválení bylo ověřeno se skupinou s 10 803 nálezy včetně zobrazení fajfek po restartu. Všechny čtyři regresní scénáře prošly s testovacími daty v systémové dočasné složce. [Výsledky testů](TESTING.md) · [Měření výkonu](BENCHMARKS.md)
+Po aktualizaci spusťte u problémových repozitářů **Zkontrolovat**, přezkoumejte úplné výsledky a výchozí stavy schvalte výslovně. RepoGuard nepřepisuje kódování souborů ani odkazy. Jiné nepodporované typy odkazů nebo kódování zůstávají neověřené.
+
+Instalátor a přenosný ZIP nejsou digitálně podepsané. Doprovází je kontrolní součty SHA-256. Zachovávají existující nastavení a výchozí stavy a neobsahují testovací programy ani data. [Stáhnout RepoGuard 1.0.7](https://github.com/barraka007-coder/RepoGuard/releases/tag/v1.0.7).

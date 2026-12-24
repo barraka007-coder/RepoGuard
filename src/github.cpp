@@ -1,4 +1,5 @@
 #include "github.hpp"
+#include "limits.hpp"
 #include "api_json.hpp"
 #include <algorithm>
 #include <deque>
@@ -6,8 +7,9 @@
 
 namespace rg {
 namespace {
-constexpr size_t small = 256 * 1024, tree_limit = 5 * 1024 * 1024, max_tree_entries = 45000;
-constexpr uint64_t max_blob = 8 * 1024 * 1024, transfer_limit = 64 * 1024 * 1024;
+constexpr auto small = limits::remote_response_bytes, tree_limit = limits::remote_tree_bytes,
+               max_tree_entries = limits::remote_tree_entries;
+constexpr uint64_t max_blob = limits::text_bytes, transfer_limit = limits::remote_transfer_bytes;
 bool letter(char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'); }
 bool digit(char ch) { return ch >= '0' && ch <= '9'; }
 bool alnum(char ch) { return letter(ch) || digit(ch); }
@@ -48,7 +50,7 @@ std::optional<std::string> read_optional(const fs::path& path) {
     const auto file = open(path);
     if (file.type == Entry::missing) return {};
     if (file.type != Entry::file) throw Failed("local Git metadata");
-    auto text = read_small(file.handle.value, 256 * 1024);
+    auto text = read_small(file.handle.value, limits::text_bytes);
     if (text.find('\0') != text.npos) throw Failed("local Git metadata");
     return text;
 }
@@ -105,7 +107,7 @@ class Inspection {
     std::optional<Content> last_content_;
 
     void note(Level level, Reason reason, std::wstring path = L".", std::string id = {}) {
-        if (notes_.size() < 200)
+        if (notes_.size() < limits::findings)
             notes_.push_back({level, reason, std::move(path), std::move(id), {}, false});
     }
     void failure(RemoteFailure issue, bool content) {
@@ -175,7 +177,7 @@ class Inspection {
         pending.emplace_back(tree, "");
         size_t trees = 0;
         while (!pending.empty()) {
-            if (++trees > 64) throw RemoteFailure{RemoteError::limit};
+            if (++trees > limits::remote_trees) throw RemoteFailure{RemoteError::limit};
             auto [sha, prefix] = std::move(pending.front());
             pending.pop_front();
             const auto result = parse_tree(sha, false);
@@ -193,14 +195,16 @@ class Inspection {
             note(Level::unknown, Reason::unreadable, path);
             return {};
         }
-        if (last_content_ && last_blob_ == item.sha) return last_content_;
+        const bool python = lower(utf8(fs::path(path).extension().native())) == ".py";
+        const auto cache_key = item.sha + (python ? ":python" : ":utf8");
+        if (last_content_ && last_blob_ == cache_key) return last_content_;
         if (blob_stop_) return {};
         if (item.size > max_blob) {
             content_complete_ = false;
             note(Level::unknown, Reason::incomplete, path);
             return {};
         }
-        if (++blob_requests_ > 320 || item.size > transfer_limit - transferred_) {
+        if (++blob_requests_ > limits::remote_blobs || item.size > transfer_limit - transferred_) {
             blob_stop_ = true;
             failure({RemoteError::limit}, true);
             return {};
@@ -209,9 +213,9 @@ class Inspection {
             auto response = request("/git/blobs/" + item.sha, static_cast<size_t>(item.size), true);
             if (response.body.size() != item.size) throw RemoteFailure{RemoteError::invalid};
             transferred_ += item.size;
-            auto checked = inspect_blob(std::move(response.body));
+            auto checked = inspect_blob(std::move(response.body), python);
             if (checked.blob != item.sha) throw RemoteFailure{RemoteError::invalid};
-            last_blob_ = item.sha;
+            last_blob_ = cache_key;
             last_content_ = std::move(checked);
             return last_content_;
         } catch (const RemoteFailure& issue) {
@@ -325,8 +329,8 @@ public:
             std::stable_partition(candidates.begin(), candidates.end(), [](const auto& path) {
                 return path.starts_with(L".") || std::wstring_view(path).find(L'\\') == std::wstring_view::npos;
             });
-            if (candidates.size() > 320) {
-                candidates.resize(320);
+            if (candidates.size() > limits::remote_blobs) {
+                candidates.resize(limits::remote_blobs);
                 content_complete_ = false;
                 note(Level::unknown, Reason::incomplete);
             }
